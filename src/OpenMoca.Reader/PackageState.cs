@@ -97,10 +97,13 @@ public sealed partial record PackageState
 
     /// <summary>
     /// This state with every trust-dependent field taken from a trust state (Reader contract §9.4): signers, relation
-    /// scopes, current reviews, the issued copy and the terms' authority. A host re-establishes trust with
-    /// <see cref="PackageTrust"/> after its trust root changes, and keeps this in place of the stored state.
+    /// scopes, current reviews, the issued copy and the terms' authority, and the <c>id</c>, <c>version</c> and
+    /// <c>relations</c> of the signed manifest, so the relations a search acts on are the ones the signers signed. A host
+    /// re-establishes trust with <see cref="PackageTrust"/> after its trust root changes, keeps this in place of the stored
+    /// state, and updates its <see cref="Search.StoreIndex"/> with it (<see cref="Search.StoreIndex.With"/>).
     /// </summary>
-    /// <exception cref="ArgumentException">The trust state is for another package digest.</exception>
+    /// <exception cref="ArgumentException">The trust state is for another package digest, or is
+    /// <see cref="TrustState.Indeterminate"/> (keep the state you had, and evaluate again later).</exception>
     public PackageState WithTrust(TrustState trust)
     {
         ArgumentNullException.ThrowIfNull(trust);
@@ -109,8 +112,16 @@ public sealed partial record PackageState
             throw new ArgumentException($"the trust state is for {trust.Digest}, not {Digest}", nameof(trust));
         }
 
+        if (trust.Indeterminate)
+        {
+            throw new ArgumentException("the trust state is indeterminate: keep the state you had and evaluate again", nameof(trust));
+        }
+
         return this with
         {
+            Id = trust.Id,
+            Version = trust.Version,
+            Relations = (JsonArray)trust.Relations.DeepClone(),
             Signers = [.. trust.Signers],
             RelationScopes = [.. trust.RelationScopes],
             Reviews = trust.Reviews.ToDictionary(kv => kv.Key, kv => (IReadOnlyList<AttestedReview>)[.. kv.Value], StringComparer.Ordinal),

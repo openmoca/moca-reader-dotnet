@@ -217,25 +217,43 @@ Three calls, new in 0.8.0, for a host whose store keeps packages as parts
 (manifest, file digests, attestation files, records) rather than as packages.
 
 **Trust from what the store keeps: `PackageTrust.Evaluate`.** Give it the
-manifest's bytes, every file's SHA-256, the attestation files, a trust root
-and a time. It runs the same checks as opening the package, in the same code,
-and returns the same signers, keys, reviews, issued copy, relation scopes and
-diagnostics (with the reason for any attestation that does not count), plus
-the window the state holds for: `TrustedFrom` (the package's own `validFrom`)
-and `TrustedUntil` (the earliest of the package's `validUntil` and the expiry
-of each key behind a valid attestation). It needs no file contents. Use it
-when your trust root changes, such as a key removed before its expiry, and to
-store trust as dated fields you can filter on.
+package digest your store keeps, the manifest's bytes, every file's SHA-256,
+the attestation files, a trust root and a time. It runs the same checks as
+opening the package, in the same code, and returns the same signers, keys,
+reviews, issued copy, relation scopes and diagnostics (with the reason for any
+attestation that does not count), with the `id`, `version` and `relations` of
+the signed manifest. It needs no file contents, and reads the clock once
+(`At`). Use it when your trust root changes, such as a key removed before its
+expiry, and to store trust as dated fields you can filter on. The dates are
+this Reader's API, not part of the Reader contract:
+
+- `SignedUntil`: how long the package is signed, the earliest expiry among
+  the keys that sign it and its own `validUntil`. Empty when it is unsigned.
+  Filter on `Signed` and `SignedUntil`.
+- `StateChangesAt`: when this state may next change (any key behind a valid
+  attestation, a reviewer's too; `validUntil`; a review dated after `At`).
+  Evaluate again then. It is not a trust date.
+- `TrustedFrom`: the package's own `validFrom`.
+- `Holds(time)`: false when the package is unsigned; otherwise true only from
+  `At` until `StateChangesAt`.
+- `Indeterminate`: a verifier could not answer (a Sigstore check that timed
+  out). Keep the state you had and try again; `WithTrust` refuses it.
 
 ```csharp
-var trust = PackageTrust.Evaluate(manifestBytes, fileDigests, attestationFiles, trustRoot, DateTimeOffset.UtcNow);
-// trust.Signed, trust.Signers, trust.Keys (each with Expires), trust.Diagnostics, trust.TrustedUntil
-var state = storedState.WithTrust(trust);   // the package state a store search uses, re-established
+var trust = PackageTrust.Evaluate(storedDigest, manifestBytes, fileDigests, attestationFiles, trustRoot, DateTimeOffset.UtcNow);
+if (!trust.Indeterminate)
+{
+    var state = storedState.WithTrust(trust);   // the package state a store search uses, re-established
+    index = index.With(state);                  // and the store's index, kept in line with it
+    // store trust.Signed and trust.SignedUntil; evaluate again at trust.StateChangesAt
+}
 ```
 
-Inputs that do not describe one package (a manifest whose bytes do not match
-its digest, a path in the wrong map) are your store's error and throw
-`ArgumentException`; what the package itself holds never throws.
+Inputs that do not describe one package (file digests that do not reproduce
+the stored package digest, a manifest whose bytes do not match its digest, a
+path in the wrong map) are your store's error and throw `ArgumentException`,
+never reported as tampering (`A008`); what the package itself holds never
+throws.
 
 **Package states on demand: `IPackageStateSource`.** `new MocaSearch(states,
 clock, backend)` with your own source asks only for the states a search needs:
@@ -243,8 +261,17 @@ the packages its candidates come from, the packages composing them, and, with
 a terms request, the packages their records name. What a search needs about
 the whole store (relation effects, who composes whom, the concepts on reading
 orders) comes from a `StoreIndex` you build once with `StoreIndex.Build` and
-rebuild when a state changes. Results are the same as with every state in
-memory. Memory per search does not grow with the store: over synthetic stores
+keep in line with `With(state)` and `Without(digest)` when a state is added,
+replaced or removed. Results are the same as with every state in memory.
+
+A search loads the state of each package a record depends on: its own, its
+composers' and those of the packages whose relations act on it. It fails
+closed: a record whose state was asked for and not given is withheld, never
+returned as if nothing limited it, and the search reports
+`S011_STATE_MISSING` (Reader contract §9.4). A loaded state that disagrees with
+your index (by the fingerprint the index keeps for each package) corrects the
+index for that search, so relation effects come from the same states as
+`signed`; it is counted, so you know to update the index. Memory per search does not grow with the store: over synthetic stores
 of 1,000 and 10,000 packages, a search allocates the same. Use it once your
 store is too large to keep every state in memory; `MemoryPackageStates` is the
 in-memory source, shared between searches. With a source of your own, call
@@ -263,8 +290,12 @@ var pool = await search.SearchAsync(query, new SearchOptions { Pool = 200 });
 **Traces.** The Reader starts OpenTelemetry spans through .NET's
 `ActivitySource`, named `OpenMoca.Reader` (`ReaderTelemetry.SourceName`): add
 it to your tracer. `moca.reader.package_trust` carries attestation and signer
-counts; `moca.reader.package_states.load` carries the states asked for, loaded
-and missing, and the store's size. Spans never carry package content.
+counts; `moca.reader.package_states.load` carries the states asked for, loaded,
+missing and stale, and the store's size. Metrics come through a `Meter` of the
+same name (add it with `AddMeter`): `moca.reader.search.records_withheld`
+(records withheld for a missing state, by `moca.state.role`) and
+`moca.reader.search.index_stale` (states that disagreed with your index). The
+target for both is 0. Spans and metrics never carry package content.
 
 ## Develop
 

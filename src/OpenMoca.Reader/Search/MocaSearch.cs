@@ -194,7 +194,9 @@ public sealed class MocaSearch
                 composition = CompositionOf(loaded, view);
             }
 
-            IReadOnlyList<CitationRecord> candidates = Narrow(Resolve(hits, now, index, loaded, view), request, caller, composition);
+            // Contract §9.4: relation effects come from the same states as signed, so from the view's index once states load.
+            var withheld = new Withheld();
+            IReadOnlyList<CitationRecord> candidates = Narrow(Resolve(hits, now, view?.Index.Relations ?? index, loaded, view, withheld), request, caller, composition);
             if (_hooks.Egress is not null)
             {
                 var tagged = candidates.Select(r => r with { Retrieval = new CitationRetrieval("search") }).ToList();
@@ -216,7 +218,7 @@ public sealed class MocaSearch
 
             // Counted afresh each round: the last round's count is the one reported.
             var excluded = caller.Terms is not null ? new TermsCount() : null;
-            var passed = Gate(candidates, caller, loaded, view, composition, resolver, excluded);
+            var passed = Gate(candidates, caller, loaded, view, composition, resolver, excluded, withheld);
             var done = passed.Count >= caller.Limit || hits.Count < size;
             var truncated = !done && _maxCandidates is { } max && size >= max;
             if (done || truncated)
@@ -228,6 +230,8 @@ public sealed class MocaSearch
 
                 // Contract §15.4: the records the terms gate removed, by reason, and how many were from hidden packages.
                 excluded?.Report(findings, "records");
+                // Contract §9.4: records withheld because a state they depend on is missing, never returned unlimited.
+                withheld.Report(findings);
 
                 view?.Report();
                 Diagnostics = findings.Items;
@@ -294,10 +298,23 @@ public sealed class MocaSearch
         var composition = CompositionOf(loaded, view);
         var resolver = ResolverFor(request, composition, view);
         var excluded = new TermsCount();
+        var withheld = new Withheld();
         var kept = new List<CitationRecord>();
         foreach (var record in records)
         {
-            if (Allowed(record.Package.Digest, loaded) && WithTerms(record, request, resolver, excluded) is { } termed)
+            if (!Allowed(record.Package.Digest, loaded))
+            {
+                continue;
+            }
+
+            // Contract §9.4: a composer's terms cannot be applied without its state, so the record is withheld.
+            if (view?.MissingFor(record.Package.Digest) is { } role)
+            {
+                withheld.Add(role);
+                continue;
+            }
+
+            if (WithTerms(record, request, resolver, excluded) is { } termed)
             {
                 kept.Add(termed);
             }
@@ -305,6 +322,7 @@ public sealed class MocaSearch
 
         var findings = new DiagnosticBag();
         excluded.Report(findings, "records");
+        withheld.Report(findings);
         view?.Report();
         Diagnostics = findings.Items;
         return kept;
@@ -382,7 +400,7 @@ public sealed class MocaSearch
         var filters = new SearchFilters(digests, exclude, _audiences, request.Locale, composed ? null : concepts, _allowUnlabelled)
         {
             // The search's own candidate check for what has no pushdown filter: upTo, and concepts bound by composition.
-            Accept = AcceptFor(caller, concepts, loaded, composition),
+            Accept = AcceptFor(caller, concepts, loaded, composition, now),
         };
         // Ask for more than the limit when the gate may drop hits (no pushdown, or a filter with no pushdown), or when
         // an egress hook reorders them and needs candidates to choose from. Either way the search asks again while too
@@ -399,7 +417,7 @@ public sealed class MocaSearch
     /// tests (steps 5.5 and 5.6) on the node's package, path and concepts. Library searches only.
     /// </summary>
     private Func<SearchHit, bool>? AcceptFor(SearchOptions caller, IReadOnlyList<string>? concepts, Dictionary<string, PackageResult> loaded,
-        CompositionIndex composition)
+        CompositionIndex composition, DateTimeOffset now)
     {
         if (_library is null)
         {
@@ -415,7 +433,6 @@ public sealed class MocaSearch
 
         var late = new Dictionary<string, (ReadingOrder Order, HashSet<string> Late)?>(StringComparer.Ordinal);
         var paths = new Dictionary<string, Dictionary<string, Content.ContentNode>>(StringComparer.Ordinal);
-        var now = _clock();
         return hit =>
         {
             if (!loaded.TryGetValue(hit.Digest, out var result))
@@ -513,7 +530,8 @@ public sealed class MocaSearch
             ? loaded.GetValueOrDefault(digest)?.ResolvedReadingOrder
             : view!.States.GetValueOrDefault(digest)?.ReadingOrder;
 
-    private List<CitationRecord> Resolve(IReadOnlyList<SearchHit> hits, DateTimeOffset now, RelationIndex index, Dictionary<string, PackageResult> loaded, StoreView? view)
+    private List<CitationRecord> Resolve(IReadOnlyList<SearchHit> hits, DateTimeOffset now, RelationIndex index, Dictionary<string, PackageResult> loaded, StoreView? view,
+        Withheld withheld)
     {
         var records = new List<CitationRecord>();
         foreach (var hit in hits)
@@ -525,6 +543,11 @@ public sealed class MocaSearch
                 {
                     records.Add(refreshed with { Score = hit.Score });
                 }
+                else if (view?.MissingFor(hit.Digest) == "own")
+                {
+                    withheld.Add("own");
+                }
+
                 continue;
             }
 
@@ -563,7 +586,7 @@ public sealed class MocaSearch
     /// best first; the caller keeps the limit.
     /// </summary>
     private List<CitationRecord> Gate(IReadOnlyList<CitationRecord> candidates, SearchOptions caller, Dictionary<string, PackageResult> loaded,
-        StoreView? view, CompositionIndex composition, TermsResolver? resolver, TermsCount? excluded)
+        StoreView? view, CompositionIndex composition, TermsResolver? resolver, TermsCount? excluded, Withheld withheld)
     {
         var concepts = ConceptsFor(caller);
         var wanted = concepts is null ? null : concepts.ToHashSet(StringComparer.Ordinal);
@@ -574,6 +597,14 @@ public sealed class MocaSearch
         {
             if (!Allowed(record.Package.Digest, loaded))
             {
+                continue;
+            }
+
+            // Contract §9.4: a record whose own, composing or relating package's state was asked for and not given is
+            // withheld, never returned as if nothing limited it (upTo, composition, composite terms, relations).
+            if (view?.MissingFor(record.Package.Digest) is { } role)
+            {
+                withheld.Add(role);
                 continue;
             }
 
@@ -707,57 +738,102 @@ public sealed class MocaSearch
     /// The package states one store search call has loaded (Reader contract §9.4), from the host's source: only those
     /// its candidates need. Ordered as the source's index, so composers and terms resolve as with every state in memory.
     /// </summary>
+    /// <remarks>
+    /// A record depends on its own package's state, the states of the packages that compose it, and the states of the
+    /// packages whose relations act on it. Each is loaded; one asked for and not given is missing, and a record that
+    /// depends on a missing state is withheld (<c>S011_STATE_MISSING</c>), never returned as if nothing limited it. A
+    /// loaded state that disagrees with the host's index corrects the index for this call (<see cref="StoreIndex.With"/>),
+    /// so relation effects and composers come from the same states as <c>signed</c>.
+    /// </remarks>
     private sealed class StoreView(IPackageStateSource source)
     {
         private readonly HashSet<string> _asked = new(StringComparer.Ordinal);
+        private readonly HashSet<string> _missing = new(StringComparer.Ordinal);
+        private readonly HashSet<string> _roots = new(StringComparer.Ordinal);
         private int _loads;
         private int _requested;
+        private int _stale;
         private TimeSpan _elapsed;
 
         public Dictionary<string, PackageState> States { get; } = new(StringComparer.Ordinal);
 
-        public IEnumerable<PackageState> Ordered => States.Values.OrderBy(s => source.Index.OrderOf(s.Digest));
+        /// <summary>The host's index, corrected by any loaded state that disagreed with it.</summary>
+        public StoreIndex Index { get; private set; } = source.Index;
 
-        /// <summary>Loads the states of these packages and of the packages composing them; true when any was new.</summary>
+        public IEnumerable<PackageState> Ordered => States.Values.OrderBy(s => Index.OrderOf(s.Digest));
+
+        /// <summary>
+        /// Loads the states these packages' records depend on: their own, their composers' and those of the packages
+        /// whose relations act on them, until none is new; true when any was new or the index was corrected.
+        /// </summary>
         public async ValueTask<bool> EnsureAsync(IEnumerable<string> digests, CancellationToken cancellationToken)
         {
-            var wanted = new List<string>();
-            foreach (var digest in digests)
+            var pending = digests.Where(_roots.Add).ToList();
+            var grew = false;
+            while (true)
             {
-                Want(digest, wanted);
-                foreach (var composer in source.Index.ComposersOf(digest))
+                var wanted = new List<string>();
+                foreach (var digest in pending)
                 {
-                    Want(composer, wanted);
+                    Want(digest, wanted);
+                    foreach (var other in Index.ComposersOf(digest).Concat(Index.ActingOn(digest)))
+                    {
+                        Want(other, wanted);
+                    }
                 }
-            }
 
-            if (wanted.Count == 0)
-            {
-                return false;
-            }
+                if (wanted.Count == 0)
+                {
+                    return grew;
+                }
 
+                var (added, corrected) = await LoadAsync(wanted, cancellationToken).ConfigureAwait(false);
+                grew |= added > 0 || corrected;
+                // A corrected index may name other composers or relations for any record so far.
+                pending = corrected ? [.. _roots] : pending;
+            }
+        }
+
+        private async ValueTask<(int Added, bool Corrected)> LoadAsync(List<string> wanted, CancellationToken cancellationToken)
+        {
             using var activity = ReaderTelemetry.Source.StartActivity(ReaderTelemetry.StateLoadSpan);
             var started = System.Diagnostics.Stopwatch.GetTimestamp();
             var states = await source.LoadAsync(wanted, cancellationToken).ConfigureAwait(false);
             var asked = wanted.ToHashSet(StringComparer.Ordinal);
             var added = 0;
+            var stale = 0;
             foreach (var state in states)
             {
                 // Only what was asked for, and only from the allowlist: a source can never widen a search.
-                if (state is not null && asked.Contains(state.Digest) && States.TryAdd(state.Digest, state))
+                if (state is null || !asked.Contains(state.Digest) || !States.TryAdd(state.Digest, state))
                 {
-                    added++;
+                    continue;
                 }
+
+                added++;
+                // The index must say what the loaded state says; where it does not, the state wins, for this call.
+                if (!Index.Agrees(state))
+                {
+                    Index = Index.With(state);
+                    stale++;
+                }
+            }
+
+            foreach (var digest in wanted.Where(d => !States.ContainsKey(d)))
+            {
+                _missing.Add(digest);
             }
 
             _elapsed += System.Diagnostics.Stopwatch.GetElapsedTime(started);
             _loads++;
             _requested += wanted.Count;
+            _stale += stale;
             activity?.SetTag("moca.states.requested", wanted.Count);
             activity?.SetTag("moca.states.loaded", added);
             activity?.SetTag("moca.states.missing", wanted.Count - added);
+            activity?.SetTag("moca.states.stale", stale);
             activity?.SetTag("moca.store.packages", source.Index.Count);
-            return added > 0;
+            return (added, stale > 0);
         }
 
         /// <summary>
@@ -775,19 +851,50 @@ public sealed class MocaSearch
             var references = records
                 .SelectMany(r => (r.Trust.SupersededBy ?? []).Concat(r.Trust.ContestedBy ?? []))
                 .Distinct(StringComparer.Ordinal)
-                .SelectMany(source.Index.DigestsNamed)
+                .SelectMany(Index.DigestsNamed)
                 .ToList();
             return await EnsureAsync(references, cancellationToken).ConfigureAwait(false) || grew;
+        }
+
+        /// <summary>
+        /// Why a record of this package must be withheld: the role of a state it depends on that was asked for and not
+        /// given (<c>own</c>, <c>composer</c> or <c>relation</c>), or null when every one was loaded.
+        /// </summary>
+        public string? MissingFor(string digest)
+        {
+            if (_missing.Count == 0)
+            {
+                return null;
+            }
+
+            if (_missing.Contains(digest))
+            {
+                return "own";
+            }
+
+            if (Index.ComposersOf(digest).Any(_missing.Contains))
+            {
+                return "composer";
+            }
+
+            return Index.ActingOn(digest).Any(_missing.Contains) ? "relation" : null;
         }
 
         /// <summary>Records the call's totals on the current span, if any: loads, states asked for and loaded, time spent.</summary>
         public void Report()
         {
+            if (_stale > 0)
+            {
+                ReaderTelemetry.IndexStale.Add(_stale);
+            }
+
             if (System.Diagnostics.Activity.Current is { } activity)
             {
                 activity.SetTag("moca.states.loads", _loads);
                 activity.SetTag("moca.states.requested", _requested);
                 activity.SetTag("moca.states.held", States.Count);
+                activity.SetTag("moca.states.missing", _missing.Count);
+                activity.SetTag("moca.states.stale", _stale);
                 activity.SetTag("moca.states.load_ms", _elapsed.TotalMilliseconds);
             }
         }
@@ -798,6 +905,36 @@ public sealed class MocaSearch
             {
                 wanted.Add(digest);
             }
+        }
+    }
+
+    /// <summary>
+    /// The records one round withheld because a state they depend on was missing (Reader contract §9.4), by the role of
+    /// that state: counted afresh each round, as the terms gate's are, and reported once.
+    /// </summary>
+    private sealed class Withheld
+    {
+        private readonly Dictionary<string, int> _byRole = new(StringComparer.Ordinal);
+
+        public int Count => _byRole.Values.Sum();
+
+        public void Add(string role) => _byRole[role] = _byRole.GetValueOrDefault(role) + 1;
+
+        public void Report(DiagnosticBag findings)
+        {
+            if (Count == 0)
+            {
+                return;
+            }
+
+            foreach (var (role, count) in _byRole)
+            {
+                ReaderTelemetry.RecordsWithheld.Add(count, new KeyValuePair<string, object?>("moca.state.role", role));
+            }
+
+            var roles = string.Join(", ", _byRole.OrderBy(kv => kv.Key, StringComparer.Ordinal).Select(kv => $"{kv.Key} {kv.Value}"));
+            findings.Add(DiagnosticCodes.S011StateMissing,
+                $"{Count} records withheld: a package state each depends on was asked for and not given ({roles})");
         }
     }
 }

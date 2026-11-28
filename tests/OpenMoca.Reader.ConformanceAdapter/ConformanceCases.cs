@@ -330,7 +330,15 @@ public static class ConformanceCases
             };
             var allowUnsigned = o["allowUnsignedRelations"]?.GetValue<bool>() == true;
             // The public constructor over states in memory is the same search over a MemoryPackageStates.
-            var states = StateSource.Value is { } makeSource ? makeSource(allowed, allowUnsigned) : new MemoryPackageStates(allowed, allowUnsigned);
+            IPackageStateSource states = StateSource.Value is { } makeSource ? makeSource(allowed, allowUnsigned) : new MemoryPackageStates(allowed, allowUnsigned);
+            // Contract §9.4: `withhold` names allowed packages whose states the host cannot give when asked (a timeout,
+            // a filter): its index still knows them.
+            if (o["withhold"] is JsonArray withholdTargets)
+            {
+                var withholdPaths = withholdTargets.Select(Str).OfType<string>().Select(t => Path.GetFullPath(Path.Combine(root, t))).ToHashSet();
+                states = new WithholdingStates(states, sources.Where(kv => withholdPaths.Contains(kv.Value)).Select(kv => kv.Key).ToHashSet(StringComparer.Ordinal));
+            }
+
             var mocaSearch = new MocaSearch(states, () => now, store, audiences, storeHooks)
             {
                 AllowUnlabelled = allowUnlabelled,

@@ -169,6 +169,12 @@ public static class DiagnosticCodes
     /// <summary>A search stopped at a bound the host set before limit records passed the gate (contract §9.2).</summary>
     public const string S010SearchTruncated = "S010_SEARCH_TRUNCATED";
 
+    /// <summary>
+    /// A store search withheld records because a package state each depends on (its own package's, a composing
+    /// package's, or one whose relations act on it) was asked for and not given (contract §9.4).
+    /// </summary>
+    public const string S011StateMissing = "S011_STATE_MISSING";
+
     // Creators' terms (contract §15)
     /// <summary>A field of terms is malformed. The package stays valid; the field counts as its strictest value when terms are applied.</summary>
     public const string U001TermsInvalid = "U001_TERMS_INVALID";
@@ -249,6 +255,7 @@ public static class DiagnosticCodes
         [S008UpToUnresolved] = DiagnosticSeverity.Warning,
         [S009SidecarItemsReplaced] = DiagnosticSeverity.Info,
         [S010SearchTruncated] = DiagnosticSeverity.Warning,
+        [S011StateMissing] = DiagnosticSeverity.Warning,
         [U001TermsInvalid] = DiagnosticSeverity.Warning,
         [U002TermsLoosened] = DiagnosticSeverity.Warning,
         [U003TermsUnknownValue] = DiagnosticSeverity.Warning,
