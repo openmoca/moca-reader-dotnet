@@ -201,4 +201,44 @@ public sealed class LocaleLookupTests
         var slot = new Structure.EditionSlot { Iri = "https://example.com/b#s", Editions = ["https://example.com/m"] };
         Assert.True(Search.StoreIndex.Build([State("a", null), State("b", [slot])], false).HasSlots);
     }
+    [Fact]
+    public void Lookup_WhenTheEntryNamesAScript_TakesNoSiblingInAnotherScript()
+    {
+        // Package spec §5.4, with the reference Reader's vectors.
+        var n = Node("en", "zh-Hans", "sr-Cyrl", "zh-Hant-HK");
+        Assert.Equal("zh-Hant-HK", Pick(n, "zh-Hant-TW", "en"));
+        Assert.Equal("default", Pick(Node("en", "zh-Hans"), "zh-Hant-TW", "en"));
+        Assert.Equal("default", Pick(n, "sr-Latn", "en"));
+        Assert.Equal("zh-Hans", Pick(n, "zh"));
+        Assert.Equal("zh-Hans", Pick(n, "zh-TW"));
+    }
+
+    [Fact]
+    public void Trimmed_KeepsSixteenEntriesOfAtMostThirtyFiveCharacters()
+    {
+        var many = Enumerable.Range(0, 20).Select(i => $"x{i}").ToList();
+        var (list, dropped) = LocaleLookup.Trimmed(many);
+        Assert.Equal(many.Take(16), list);
+        Assert.Equal(4, dropped);
+        var tooLong = LocaleLookup.Trimmed(["a-" + new string('b', 34), "fr"]);
+        Assert.Equal(["fr"], tooLong.List);
+        Assert.Equal(1, tooLong.Dropped);
+        Assert.Equal(0, LocaleLookup.Trimmed(["a-" + new string('b', 33)]).Dropped);
+    }
+
+    [Fact]
+    public void Choose_TagsEditionsWithTheirLocales_AndFallsBackToTheCompositesLanguage()
+    {
+        // Package spec §7.4, "Choosing", with the reference Reader's vectors.
+        var slot = new Structure.EditionSlot { Iri = "https://example.com/c#s", Editions = ["https://example.com/ar", "https://example.com/en", "https://example.com/zh"], Default = "https://example.com/zh" };
+        var tags = new Dictionary<string, IReadOnlyList<string>>
+        {
+            ["https://example.com/ar"] = ["ar"],
+            ["https://example.com/en"] = ["en", "fr"],
+        };
+        Assert.Equal("https://example.com/en", Structure.Editions.Choose(slot, tags, ["fr"], null));
+        Assert.Equal("https://example.com/en", Structure.Editions.Choose(slot, tags, ["de"], "en"));
+        Assert.Equal("https://example.com/ar", Structure.Editions.Choose(slot, tags, ["de"], null));
+        Assert.Equal("https://example.com/ar", Structure.Editions.Choose(slot, tags, ["de"], "ja"));
+    }
 }

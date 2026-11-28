@@ -4,9 +4,10 @@ namespace OpenMoca.Reader.Content;
 
 /// <summary>
 /// What a translation takes from its default file (package spec §5.4). A translation that does not write
-/// <c>moca.audience</c>, <c>moca.concepts</c>, OKF <c>status</c>, <c>moca.valid_from</c> or <c>moca.valid_until</c> has
-/// its default representation's value for each, key by key. A key the translation writes is its own, even when its
-/// value is invalid.
+/// <c>moca.audience</c>, <c>moca.concepts</c>, OKF <c>status</c>, OKF <c>stale_after</c>, <c>moca.valid_from</c>,
+/// <c>moca.valid_until</c> or <c>moca.contested_by</c> has its default representation's value for each, key by key. A key
+/// the translation writes is its own, even when its value is invalid. Every rule that reads one of these keys goes
+/// through here, so they all find the default file the same way.
 /// </summary>
 internal static class Inheritance
 {
@@ -32,9 +33,15 @@ internal static class Inheritance
     public static JsonNode? Inherited(ContentNode node, Representation rep, string key)
     {
         var source = SourceOf(node, rep, key);
-        return key == "status" ? source.Frontmatter["status"] : (source.Frontmatter["moca"] as JsonObject)?[key];
+        return TopLevel(key) ? source.Frontmatter[key] : (source.Frontmatter["moca"] as JsonObject)?[key];
     }
 
+    /// <summary>Whether a translation writes its own <paramref name="key"/>.</summary>
+    public static bool WritesOwn(Representation rep, string key) => Writes(rep.Frontmatter, key);
+
+    /// <summary>OKF keys at the top level of the front matter; every other inherited key is under <c>moca</c>.</summary>
+    private static bool TopLevel(string key) => key is "status" or "stale_after";
+
     private static bool Writes(JsonObject frontmatter, string key) =>
-        key == "status" ? frontmatter.ContainsKey("status") : frontmatter["moca"] is JsonObject moca && moca.ContainsKey(key);
+        TopLevel(key) ? frontmatter.ContainsKey(key) : frontmatter["moca"] is JsonObject moca && moca.ContainsKey(key);
 }

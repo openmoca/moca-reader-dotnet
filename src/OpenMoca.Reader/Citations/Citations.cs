@@ -88,12 +88,16 @@ public static class Citations
         // Package spec §4.4: the node's window is the intersection of the package's and its own. A bound that does
         // not parse, or a window whose end is not after its start, is ignored: it never takes a node out of force.
         // Package spec §5.4: a translation takes the bounds and status it does not write from its default file.
+        // Package spec §5.4: a window of one own bound and one inherited fails closed when it is empty, so an inherited
+        // end that has passed retires the translation whatever its own start.
+        var mixed = ReferenceEquals(Inheritance.SourceOf(node, rep, "valid_from"), rep) != ReferenceEquals(Inheritance.SourceOf(node, rep, "valid_until"), rep);
         var (validFrom, validUntil, from, until) = Dates.EffectiveWindow(
             Str(manifest["validFrom"]), Str(manifest["validUntil"]),
-            Str(Inheritance.Inherited(node, rep, "valid_from")), Str(Inheritance.Inherited(node, rep, "valid_until")));
+            Str(Inheritance.Inherited(node, rep, "valid_from")), Str(Inheritance.Inherited(node, rep, "valid_until")), mixed);
         var statusValue = Str(Inheritance.Inherited(node, rep, "status"));
         var supersededBy = index?.Superseded.GetValueOrDefault(key) ?? [];
-        var contestedBy = (moca["contested_by"] as JsonArray ?? []).Select(Str).OfType<string>()
+        // Package spec §5.4: stale_after and moca.contested_by are inherited too.
+        var contestedBy = (Inheritance.Inherited(node, rep, "contested_by") as JsonArray ?? []).Select(Str).OfType<string>()
             .Concat(index?.Contested.GetValueOrDefault(key) ?? [])
             .ToList();
         var sources = new Dictionary<string, JsonObject>(StringComparer.Ordinal);
@@ -106,7 +110,8 @@ public static class Citations
         }
 
         var audience = Search.Audience.Of(node, rep);
-        var staleAfter = DateOrNull(Str(fm["stale_after"]) ?? fm["stale_after"]?.ToJsonString());
+        var stale = Inheritance.Inherited(node, rep, "stale_after");
+        var staleAfter = DateOrNull(Str(stale) ?? stale?.ToJsonString());
         var staleAt = Dates.Parse(staleAfter);
 
         var evidence = new List<CitationEvidence>();
@@ -168,7 +173,9 @@ public static class Citations
                 License = license,
                 Copyright = copyright,
                 // Package spec §5.7: the valid media descriptions, in order.
-                Media = rep.Media.Count > 0 ? [.. rep.Media.Select(d => new CitationMedia(d.Source, d.Resource, d.Type, d.Duration, d.Digest, d.Transcript) { AlternateOf = d.AlternateOf, Sync = d.Sync, Captions = d.Captions })] : null,
+                Media = rep.Media.Count > 0 ? [.. rep.Media.Select(d => new CitationMedia(d.Source, d.Resource, d.Type, d.Duration, d.Digest, d.Transcript) { AlternateOf = d.AlternateOf, Sync = d.Sync })] : null,
+                // Package spec §5.7: the timed text tracks that stand.
+                Tracks = rep.Tracks.Count > 0 ? [.. rep.Tracks] : null,
             },
             Span = new CitationSpan(rep.BodyOffset, rep.BodyOffset + Encoding.UTF8.GetByteCount(body)),
             Text = text,

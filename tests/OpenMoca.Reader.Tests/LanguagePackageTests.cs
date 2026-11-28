@@ -38,7 +38,7 @@ public sealed class LanguagePackageTests : IDisposable
     }
 
     [Fact]
-    public async Task CaptionTracks_AreCheckedEntryByEntry_AndTheDescriptionStands()
+    public async Task Tracks_AreCheckedEntryByEntry_BesideTheMedia()
     {
         var result = await ReadAsync(
             """{ "id": "https://example.com/talk", "version": "1.0.0", "title": "T" }""",
@@ -62,25 +62,30 @@ public sealed class LanguagePackageTests : IDisposable
                     - source: video
                       type: video/mp4
                       transcript: transcript
-                      captions:
-                        - { source: captions-fr, language: fr }
-                        - { source: transcript, language: en, kind: captions }
-                        - { source: captions-fr, language: fr, kind: captions }
-                        - { source: unknown, language: de }
-                        - { source: page, language: en }
-                        - { source: transcript, language: en, kind: karaoke }
+                  tracks:
+                    - { media: video, source: captions-fr, language: fr, label: Français }
+                    - { media: video, source: transcript, language: en, kind: captions }
+                    - { media: video, source: captions-fr, language: fr, kind: captions }
+                    - { media: audio, source: captions-fr, language: fr }
+                    - { media: video, source: unknown, language: de }
+                    - { media: video, source: page, language: en }
+                    - { media: video, source: transcript, language: en, kind: karaoke }
                 ---
 
                 Welcome.
                 """));
 
-        var media = Assert.Single(new Library().Add(result).Citations().Single().Node.Media!);
+        var node = new Library().Add(result).Citations().Single().Node;
+        var media = Assert.Single(node.Media!);
 
+        // Package spec §5.7: tracks sit beside the media list; the description stands with none inside it.
         Assert.True(result.Valid);
         Assert.Equal("transcript", media.Transcript);
-        Assert.Equal([new("captions-fr", "fr", "subtitles"), new("transcript", "en", "captions")], media.Captions!);
+        Assert.Equal([new("video", "captions-fr", "fr", "subtitles", "Français"), new("video", "transcript", "en", "captions")], node.Tracks!);
         Assert.Contains(result.Diagnostics, d => d.Code == DiagnosticCodes.C006EvidenceSourceUnknown);
-        Assert.Equal(3, result.Diagnostics.Count(d => d.Code == DiagnosticCodes.C005FieldInvalid && d.Message.Contains("caption track", StringComparison.Ordinal)));
+        // A repeated media and source pair, a track for media no description describes, a source that is not WebVTT, and an
+        // unknown kind (which the node schema reports too).
+        Assert.Equal(4, result.Diagnostics.Count(d => d.Code == DiagnosticCodes.C005FieldInvalid && (d.Message.StartsWith("track ", StringComparison.Ordinal) || d.Message.StartsWith("a track ", StringComparison.Ordinal))));
     }
 
     [Fact]

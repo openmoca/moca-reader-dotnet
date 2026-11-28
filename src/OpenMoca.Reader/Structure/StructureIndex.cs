@@ -282,9 +282,11 @@ public sealed class StructureIndex
         var loaded = _library.Packages.Select(p => p.Result.Digest).OfType<string>().ToHashSet(StringComparer.Ordinal);
         bool Returns(PackageResult r) => r.Digest is { } d && loaded.Contains(d)
             && Search.Availability.SummaryPasses(Search.Availability.FileSummary(r), now, (index.Superseded.GetValueOrDefault($"{r.Id}@{r.Version}")?.Count ?? 0) > 0, false, null, false, null);
-        var languages = found.Available.Where(kv => Returns(kv.Value))
-            .ToDictionary(kv => kv.Key, kv => JsonValues.StringOf(kv.Value.Manifest?["language"]) is { Length: > 0 } l ? l : null, StringComparer.Ordinal);
-        return OpenMoca.Reader.Structure.Editions.Choose(found.Slot, languages, locale);
+        var tags = found.Available.Where(kv => Returns(kv.Value))
+            .ToDictionary(kv => kv.Key, kv => OpenMoca.Reader.Structure.Editions.TagsOf(
+                JsonValues.StringOf(kv.Value.Manifest?["language"]),
+                (kv.Value.Manifest?["locales"] as System.Text.Json.Nodes.JsonArray)?.Select(JsonValues.StringOf).OfType<string>().ToList()), StringComparer.Ordinal);
+        return OpenMoca.Reader.Structure.Editions.Choose(found.Slot, tags, locale, found.Language);
     }
 
     /// <summary>
@@ -292,7 +294,7 @@ public sealed class StructureIndex
     /// that can be chosen: of the loaded composites that declare it, the one in force and not superseded, then the highest
     /// version, then the lowest digest.
     /// </summary>
-    private (EditionSlot Slot, Dictionary<string, PackageResult> Available)? SlotOf(string iri)
+    private (EditionSlot Slot, Dictionary<string, PackageResult> Available, string? Language)? SlotOf(string iri)
     {
         var now = _library.Clock();
         var index = _library.Relations();
@@ -315,7 +317,7 @@ public sealed class StructureIndex
                 }
             }
 
-            return (slot, available);
+            return (slot, available, JsonValues.StringOf(result.Manifest?["language"]) is { Length: > 0 } own ? own : null);
         }
 
         return null;

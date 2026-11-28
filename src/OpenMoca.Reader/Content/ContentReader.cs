@@ -279,6 +279,7 @@ internal static partial class ContentReader
             CheckEvidenceSources(file, frontmatter, diagnostics);
             CheckPaths(file, frontmatter, split.Body, files, diagnostics);
             var media = MediaDescriptions(file, frontmatter, files, diagnostics);
+            var tracks = TrackList(file, frontmatter, media, files, diagnostics);
             var evidenceChecks = VerifyEvidence(file, frontmatter, files, bytes, diagnostics, limits, sourceText, budget, media);
 
             var representation = new Representation
@@ -291,6 +292,7 @@ internal static partial class ContentReader
                 Sha256 = fileDigests.GetValueOrDefault(file),
                 EvidenceChecks = evidenceChecks,
                 Media = media,
+                Tracks = tracks,
                 Contributors = contributors,
             };
             if (!byKey.TryGetValue(key, out var node))
@@ -330,6 +332,17 @@ internal static partial class ContentReader
                 else if (JsonValues.StringOf(own) is { } tag && LanguageTag().IsMatch(tag))
                 {
                     node.Language = tag;
+                }
+            }
+
+            // Package spec §5.4: a translation whose tag is its node's own language would be a second file for one tag;
+            // it is reported and ignored, so the default file answers for that language.
+            if (node.Language is { } nodeLanguage)
+            {
+                foreach (var same in node.Representations.Where(r => r.Locale is not null && string.Equals(r.Locale, nodeLanguage, StringComparison.OrdinalIgnoreCase)).ToList())
+                {
+                    diagnostics.Add(DiagnosticCodes.C012TranslationSameTag, $"{same.File} is tagged {same.Locale}, the language of its node's default file; it is ignored", same.File);
+                    node.Representations.Remove(same);
                 }
             }
 
@@ -509,11 +522,11 @@ internal static partial class ContentReader
     [GeneratedRegex(@"^sha256:[a-f0-9]{64}\z")]
     private static partial Regex Sha256Digest();
 
-    private static readonly HashSet<string> MediaKeys = new(["source", "type", "duration", "digest", "transcript", "alternateOf", "sync", "captions"], StringComparer.Ordinal);
+    private static readonly HashSet<string> MediaKeys = new(["source", "type", "duration", "digest", "transcript", "alternateOf", "sync"], StringComparer.Ordinal);
 
-    // Package spec §5.7, caption tracks: HTML's track kinds, and the BCP 47 shape the manifest's tags have.
-    private static readonly HashSet<string> CaptionKinds = new(["subtitles", "captions", "descriptions", "chapters"], StringComparer.Ordinal);
-    private static readonly HashSet<string> CaptionKeys = new(["source", "language", "kind"], StringComparer.Ordinal);
+    // Package spec §5.7, tracks: HTML's track kinds, and the BCP 47 shape the manifest's tags have.
+    private static readonly HashSet<string> TrackKinds = new(["subtitles", "captions", "descriptions", "chapters"], StringComparer.Ordinal);
+    private static readonly HashSet<string> TrackKeys = new(["media", "source", "language", "kind", "label"], StringComparer.Ordinal);
 
     [GeneratedRegex(@"^[A-Za-z]{2,3}(-[A-Za-z0-9]{1,8})*\z")]
     private static partial Regex LanguageTag();
@@ -576,11 +589,6 @@ internal static partial class ContentReader
             return false;
         }
 
-        // Package spec §5.7: a bad caption entry is dropped on its own; only a captions that is not a list fails the description.
-        if (m.ContainsKey("captions") && m["captions"] is not JsonArray)
-        {
-            return false;
-        }
 
         return !m.ContainsKey("sync") || (m["sync"] is JsonArray { Count: > 0 } sync && sync.All(WellFormedSyncEntry));
     }
@@ -684,7 +692,6 @@ internal static partial class ContentReader
             output.Add(new MediaDescription(sourceId, resource, JsonValues.StringOf(m["type"])!, NumberOf(m["duration"]), JsonValues.StringOf(m["digest"]), transcript)
             {
                 TranscriptPath = transcriptPath,
-                Captions = m["captions"] is JsonArray captions ? CaptionTracks(file, sourceId, captions, sources, files, diagnostics) : null,
             });
             raw.Add(m);
         }
@@ -723,56 +730,72 @@ internal static partial class ContentReader
     }
 
     /// <summary>
-    /// Package spec §5.7, caption tracks: each entry checked on its own, and the description stands. An entry that is not
-    /// <c>{ source, language, kind? }</c> with a BCP 47 tag and an HTML track kind, a second entry with the same source,
-    /// or a source that is not a WebVTT file under sources/ or media/ is C005; an unknown source is C006. Null when no
-    /// track stands.
+    /// Package spec §5.7, tracks: the node's timed text tracks that stand, in order. <c>moca.tracks</c> sits beside
+    /// <c>moca.media</c>, so a Reader that does not know it keeps the media. Each entry is checked on its own: one that is
+    /// not <c>{ media, source, language, kind?, label? }</c>, names no media description that stands, names an unknown
+    /// source (C006), a source that is not a WebVTT file under sources/ or media/, or repeats a media and source pair,
+    /// is dropped (C005).
     /// </summary>
-    private static List<CaptionTrack>? CaptionTracks(string file, string mediaSource, JsonArray captions, Dictionary<string, JsonObject> sources,
+    private static List<MediaTrack> TrackList(string file, JsonObject frontmatter, IReadOnlyList<MediaDescription> media,
         IReadOnlyDictionary<string, string> files, DiagnosticBag diagnostics)
     {
-        var tracks = new List<CaptionTrack>();
-        var seen = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var entry in captions)
+        var tracks = new List<MediaTrack>();
+        if ((frontmatter["moca"] as JsonObject)?["tracks"] is not JsonArray list)
         {
-            var c = entry as JsonObject;
-            var source = JsonValues.StringOf(c?["source"]);
-            var language = JsonValues.StringOf(c?["language"]);
-            var kind = c is not null && c.ContainsKey("kind") ? JsonValues.StringOf(c["kind"]) : "subtitles";
-            if (c is null || c.Any(p => !CaptionKeys.Contains(p.Key)) || source is not { Length: > 0 } || language is null
-                || !LanguageTag().IsMatch(language) || kind is null || !CaptionKinds.Contains(kind))
+            return tracks;
+        }
+
+        var sources = SourcesById(frontmatter);
+        var described = media.Select(d => d.Source).ToHashSet(StringComparer.Ordinal);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var entry in list)
+        {
+            var t = entry as JsonObject;
+            var mediaSource = JsonValues.StringOf(t?["media"]);
+            var source = JsonValues.StringOf(t?["source"]);
+            var language = JsonValues.StringOf(t?["language"]);
+            var kind = t is not null && t.ContainsKey("kind") ? JsonValues.StringOf(t["kind"]) : "subtitles";
+            var label = t is not null && t.ContainsKey("label") ? JsonValues.StringOf(t["label"]) : null;
+            var labelOk = t is null || !t.ContainsKey("label") || label is { Length: > 0 and <= 200 };
+            if (t is null || t.Any(p => !TrackKeys.Contains(p.Key)) || mediaSource is not { Length: > 0 } || source is not { Length: > 0 }
+                || language is null || !LanguageTag().IsMatch(language) || kind is null || !TrackKinds.Contains(kind) || !labelOk)
             {
                 diagnostics.Add(DiagnosticCodes.C005FieldInvalid,
-                    $"media \"{mediaSource}\" has a caption track that is not {{ source, language, kind? }} with a BCP 47 tag and an HTML track kind; it is dropped", file);
+                    "a track is not { media, source, language, kind?, label? } with a BCP 47 tag and an HTML track kind; it is dropped", file);
+                continue;
+            }
+
+            if (!described.Contains(mediaSource))
+            {
+                diagnostics.Add(DiagnosticCodes.C005FieldInvalid,
+                    $"track \"{source}\" names media \"{mediaSource}\", which no media description that stands describes; it is dropped", file);
                 continue;
             }
 
             if (!sources.TryGetValue(source, out var declared))
             {
-                diagnostics.Add(DiagnosticCodes.C006EvidenceSourceUnknown,
-                    $"media \"{mediaSource}\" has a caption track \"{source}\", which sources[] does not declare; it is dropped", file);
+                diagnostics.Add(DiagnosticCodes.C006EvidenceSourceUnknown, $"track \"{source}\" names a source that sources[] does not declare; it is dropped", file);
                 continue;
             }
 
-            if (seen.Contains(source))
+            if (!seen.Add($"{mediaSource}\u0000{source}"))
             {
-                diagnostics.Add(DiagnosticCodes.C005FieldInvalid, $"media \"{mediaSource}\" lists caption track \"{source}\" twice; the later one is dropped", file);
+                diagnostics.Add(DiagnosticCodes.C005FieldInvalid, $"track \"{source}\" is listed twice for media \"{mediaSource}\"; the later one is dropped", file);
                 continue;
             }
 
             var path = LocalEvidencePath(file, JsonValues.StringOf(declared["resource"]), files);
             if (path is null || EvidenceText.KindOf(path) != SourceKind.WebVtt)
             {
-                diagnostics.Add(DiagnosticCodes.C005FieldInvalid,
-                    $"media \"{mediaSource}\" caption track \"{source}\" is not a WebVTT file under sources/ or media/; it is dropped", file);
+                seen.Remove($"{mediaSource}\u0000{source}");
+                diagnostics.Add(DiagnosticCodes.C005FieldInvalid, $"track \"{source}\" is not a WebVTT file under sources/ or media/; it is dropped", file);
                 continue;
             }
 
-            seen.Add(source);
-            tracks.Add(new CaptionTrack(source, language, kind));
+            tracks.Add(new MediaTrack(mediaSource, source, language, kind, label));
         }
 
-        return tracks.Count > 0 ? tracks : null;
+        return tracks;
     }
 
     /// <summary>

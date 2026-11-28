@@ -54,17 +54,19 @@ public static partial class Dates
     /// </summary>
     /// <returns>The bounds as written (or null) and as instants (or null).</returns>
     public static (string? From, string? Until, DateTimeOffset? FromAt, DateTimeOffset? UntilAt) EffectiveWindow(
-        string? packageFrom, string? packageUntil, string? nodeFrom, string? nodeUntil)
+        string? packageFrom, string? packageUntil, string? nodeFrom, string? nodeUntil, bool closed = false)
     {
-        static (DateTimeOffset? F, DateTimeOffset? U) Window(string? from, string? until)
+        // With closed (package spec §5.4: a translation's window mixing an own and an inherited bound), a node window
+        // whose end is not after its start is kept, so the node is never in force.
+        static (DateTimeOffset? F, DateTimeOffset? U) Window(string? from, string? until, bool keep)
         {
             var f = Parse(from);
             var u = Parse(until);
-            return f is not null && u is not null && u <= f ? (null, null) : (f, u);
+            return !keep && f is not null && u is not null && u <= f ? (null, null) : (f, u);
         }
 
-        var (pf, pu) = Window(packageFrom, packageUntil);
-        var (nf, nu) = Window(nodeFrom, nodeUntil);
+        var (pf, pu) = Window(packageFrom, packageUntil, false);
+        var (nf, nu) = Window(nodeFrom, nodeUntil, closed);
         var (from, fromAt) = nf is not null && (pf is null || nf >= pf) ? (nodeFrom, nf) : (packageFrom, pf);
         var (until, untilAt) = nu is not null && (pu is null || nu <= pu) ? (nodeUntil, nu) : (packageUntil, pu);
         return (fromAt is null ? null : from, untilAt is null ? null : until, fromAt, untilAt);

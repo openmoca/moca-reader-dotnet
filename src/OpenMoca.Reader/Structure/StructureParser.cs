@@ -21,6 +21,29 @@ public static partial class StructureParser
     private const string Owl = "http://www.w3.org/2002/07/owl#";
 
     /// <summary>Core predicates, normalised to one direction: (kind, flip).</summary>
+    private const string MocaNamespace = "https://w3id.org/moca/ns#";
+
+    /// <summary>Package spec §7.4: why a predicate is a near miss of the edition-group terms, or null.</summary>
+    private static string? NearMiss(string iri)
+    {
+        foreach (var prefix in new[] { "http://schema.org/", "http://www.schema.org/", "https://www.schema.org/" })
+        {
+            if (iri.StartsWith(prefix, StringComparison.Ordinal) && Predicates.ContainsKey("https://schema.org/" + iri[prefix.Length..]))
+            {
+                return $"<{iri}> is read only as <https://schema.org/{iri[prefix.Length..]}>; the statement is ignored";
+            }
+        }
+
+        if (iri.StartsWith(MocaNamespace, StringComparison.Ordinal))
+        {
+            return $"<{iri}> is not a term of the moca: vocabulary; the statement is ignored";
+        }
+
+        return string.Equals(iri, Editions.MocaDefaultEdition, StringComparison.OrdinalIgnoreCase) || iri.StartsWith("http://w3id.org/moca/ns#", StringComparison.OrdinalIgnoreCase)
+            ? $"<{iri}> is not a term of the moca: vocabulary; did you mean <{Editions.MocaDefaultEdition}>? The statement is ignored"
+            : null;
+    }
+
     private static readonly Dictionary<string, (string Kind, bool Flip)> Predicates = new(StringComparer.Ordinal)
     {
         [$"{Skos}prefLabel"] = ("label", false),
@@ -340,6 +363,13 @@ public static partial class StructureParser
 
             if (!Predicates.TryGetValue(predicate, out var known))
             {
+                // Package spec §7.4, "Problems": only https://schema.org/ is read; a near miss, or a term the moca:
+                // vocabulary does not define, is reported, never ignored silently.
+                if (NearMiss(predicate) is { } near)
+                {
+                    diagnostics.Add(DiagnosticCodes.O006EditionGroupInvalid, near, file);
+                }
+
                 continue;
             }
 

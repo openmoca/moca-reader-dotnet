@@ -104,9 +104,10 @@ public sealed partial record PackageState
     {
         ArgumentNullException.ThrowIfNull(result);
         var contests = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
-        foreach (var rep in result.Nodes.SelectMany(n => n.Representations))
+        foreach (var (node, rep) in result.Nodes.SelectMany(n => n.Representations.Select(r => (n, r))))
         {
-            if (rep.Moca["contested_by"] is JsonArray list && list.Count > 0)
+            // Package spec §5.4: a translation's contests are its default file's unless it writes its own.
+            if (Content.Inheritance.Inherited(node, rep, "contested_by") is JsonArray list && list.Count > 0)
             {
                 contests[rep.File] = [.. list.Select(JsonValues.StringOf).OfType<string>()];
             }

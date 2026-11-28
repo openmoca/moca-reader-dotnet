@@ -30,6 +30,11 @@ public sealed record CompositionMember
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? Language { get; init; }
 
+    /// <summary>The member's manifest <c>locales</c>, when it has any: an edition's tags beside its language (package spec §7.4).</summary>
+    [JsonPropertyName("locales")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<string>? Locales { get; init; }
+
     /// <summary>Whether the composing package's structure declares the member's id as a concept.</summary>
     [JsonPropertyName("bound")] public required bool Bound { get; init; }
 
@@ -52,6 +57,11 @@ public sealed record CompositionState
 
     /// <summary>The links above each declared identifier, in the composing package's own graph.</summary>
     [JsonPropertyName("up")] public required IReadOnlyDictionary<string, IReadOnlyList<string>> Up { get; init; }
+
+    /// <summary>The composing package's own <c>language</c>, when it has slots: the slots' fallback after the default edition (package spec §7.4).</summary>
+    [JsonPropertyName("language")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Language { get; init; }
 
     /// <summary>The composing package's edition groups (package spec §7.4), when it has any.</summary>
     [JsonPropertyName("slots")]
@@ -83,6 +93,7 @@ public static class Composition
         bool Declared(string iri) => graph is not null && graph.Concepts.TryGetValue(iri, out var c) && c.Declared is not null;
 
         var entries = new Dictionary<string, (string Id, string? Language, bool Bound, List<string> Nodes, SortedSet<string> Parents)>(StringComparer.Ordinal);
+        var localesOf = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
         var listed = new HashSet<string>(StringComparer.Ordinal);
         var starts = new List<string>();
         var queue = new Queue<(IEnumerable<PackageMember> Members, string? Parent)>();
@@ -110,6 +121,10 @@ public static class Composition
                     var language = JsonValues.StringOf(child.Manifest?["language"]) is { Length: > 0 } l ? l : null;
                     entry = (child.Id, language, Declared(child.Id), nodes, new SortedSet<string>(StringComparer.Ordinal));
                     entries[child.Digest] = entry;
+                    if ((child.Manifest?["locales"] as System.Text.Json.Nodes.JsonArray)?.Select(JsonValues.StringOf).OfType<string>().ToList() is { Count: > 0 } childLocales)
+                    {
+                        localesOf[child.Digest] = childLocales;
+                    }
                     if (entry.Bound)
                     {
                         starts.Add(child.Id);
@@ -169,12 +184,14 @@ public static class Composition
                 Id = kv.Value.Id,
                 Direct = listed.Contains(kv.Key),
                 Language = kv.Value.Language,
+                Locales = localesOf.GetValueOrDefault(kv.Key),
                 Bound = kv.Value.Bound,
                 Nodes = kv.Value.Nodes,
                 Parents = [.. kv.Value.Parents],
             })],
             Up = up.Where(kv => kv.Value.Count > 0).ToDictionary(kv => kv.Key, kv => kv.Value, StringComparer.Ordinal),
-            // Package spec §7.4: the composite's edition groups.
+            // Package spec §7.4: the composite's own language, and its edition groups.
+            Language = result.Structure?.Slots is { Count: > 0 } && JsonValues.StringOf(result.Manifest?["language"]) is { Length: > 0 } own ? own : null,
             Slots = result.Structure?.Slots is { Count: > 0 } slots ? [.. slots] : null,
         };
     }
@@ -191,6 +208,7 @@ public sealed class Composer
     internal Composer(string digest, CompositionState composition)
     {
         Digest = digest;
+        Language = composition.Language;
         foreach (var m in composition.Members ?? [])
         {
             if (m?.Digest is null || m.Id is null)
@@ -260,6 +278,58 @@ public sealed class Composer
     public IReadOnlyList<(EditionSlot Slot, Dictionary<string, CompositionMember> Available)> Slots => _slots;
 
     private readonly Dictionary<string, IReadOnlyList<string>> _membersUnder = new(StringComparer.Ordinal);
+    private Dictionary<string, List<(EditionSlot Slot, Dictionary<string, CompositionMember> Available, string Id)>>? _byEdition;
+    private readonly Dictionary<string, IReadOnlyList<(EditionSlot Slot, Dictionary<string, CompositionMember> Available, List<string> Holding)>> _slotsFor = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// Contract §3: the slots that hold a member's records, each with the ids of its editions the member is under,
+    /// indexed by edition digest so a record costs its own slots only. Computed once per member.
+    /// </summary>
+    public IReadOnlyList<(EditionSlot Slot, Dictionary<string, CompositionMember> Available, List<string> Holding)> SlotsFor(string digest)
+    {
+        if (_byEdition is null)
+        {
+            _byEdition = new Dictionary<string, List<(EditionSlot, Dictionary<string, CompositionMember>, string)>>(StringComparer.Ordinal);
+            foreach (var (slot, available) in _slots)
+            {
+                foreach (var (id, e) in available)
+                {
+                    if (!_byEdition.TryGetValue(e.Digest, out var list))
+                    {
+                        list = [];
+                        _byEdition[e.Digest] = list;
+                    }
+
+                    list.Add((slot, available, id));
+                }
+            }
+        }
+
+        if (!_slotsFor.TryGetValue(digest, out var found))
+        {
+            var bySlot = new List<(EditionSlot Slot, Dictionary<string, CompositionMember> Available, List<string> Holding)>();
+            foreach (var d in Under(digest))
+            {
+                foreach (var (slot, available, id) in _byEdition.GetValueOrDefault(d) ?? [])
+                {
+                    var at = bySlot.FindIndex(x => ReferenceEquals(x.Slot, slot));
+                    if (at < 0)
+                    {
+                        bySlot.Add((slot, available, [id]));
+                    }
+                    else
+                    {
+                        bySlot[at].Holding.Add(id);
+                    }
+                }
+            }
+
+            found = bySlot;
+            _slotsFor[digest] = found;
+        }
+
+        return found;
+    }
 
     /// <summary>The members under an edition in this composition, the edition itself included.</summary>
     public IReadOnlyList<string> MembersUnder(string digest)
@@ -300,8 +370,8 @@ public sealed class Composer
                 continue;
             }
 
-            var languages = available.ToDictionary(kv => kv.Key, kv => kv.Value.Language, StringComparer.Ordinal);
-            if (Editions.Choose(slot, languages, locale) is not { } chosen || !holding.Contains(chosen, StringComparer.Ordinal))
+            var tags = available.ToDictionary(kv => kv.Key, kv => Editions.TagsOf(kv.Value.Language, kv.Value.Locales), StringComparer.Ordinal);
+            if (Editions.Choose(slot, tags, locale, Language) is not { } chosen || !holding.Contains(chosen, StringComparer.Ordinal))
             {
                 return false;
             }
@@ -330,6 +400,9 @@ public sealed class Composer
 
         return output;
     }
+
+    /// <summary>The composing package's own language, the slots' fallback after the default edition (package spec §7.4).</summary>
+    public string? Language { get; private init; }
 
     /// <summary>The composing package's digest.</summary>
     public string Digest { get; }
