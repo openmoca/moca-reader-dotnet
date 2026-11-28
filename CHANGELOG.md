@@ -98,6 +98,23 @@ translation inherits, edition groups and `node.locale` for a node in its own lan
   asks the backend for more than the limit only when a slot may fold. Unit test in `LocaleLookupTests`.
 - **The terms gate's place** (contract §9.2 step 5.7): the spec now says what this Reader already did. Comments only.
 
+### Changed (after review: moca-spec 0.8.0 stage 4)
+
+- **Inheritance**: `stale_after` and `moca.contested_by` are inherited too, and `moca.audience` goes through
+  `Inheritance` like every other key; a window of one own and one inherited bound that is empty keeps a translation
+  out of force. A translation tagged with its node's own language is ignored (`C012_TRANSLATION_SAME_TAG`).
+- **Lookup**: the sibling step keeps to a script the entry names; `LocaleLookup.Trimmed` caps a list at 16 entries of
+  35 characters, and a search reports what it dropped (`S014_LOCALE_TRIMMED`, a count only). `localeMode` first stops
+  at `MocaSearch.FirstBound` (1,000) candidates when the host set no bound (`S010`).
+- **Edition groups**: `Editions.Choose` tags each edition with its `language` and `locales`, and falls back to the
+  composite's language before the lowest id (`CompositionMember.Locales`, `CompositionState.Language`); `O007` for an
+  edition no signer covers; `O006` for near misses of the terms; `A011_SIGNER_SCOPE_WIDE` for a signer whose `ids`
+  entry names no host; `Composer.SlotsFor` indexes slots by edition digest.
+- **Tracks**: `moca.tracks` beside `moca.media` (`MediaTrack`, `Representation.Tracks`, `CitationNode.Tracks`) in place
+  of `captions` inside a media description (`CaptionTrack` and `CitationMedia.Captions` are gone; neither was in a
+  release). Both embedded schemas follow moca-spec.
+- `MocaReader.MocaVersion` is `0.8`.
+
 ### Added (content in more than one language: moca-spec 0.8.0)
 
 - **`locale` as a priority list**: `SearchOptions.Locale`, `SearchFilters.Locale`, `Library.Citations`,

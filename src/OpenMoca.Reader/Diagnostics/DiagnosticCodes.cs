@@ -76,6 +76,9 @@ public static class DiagnosticCodes
     /// <summary>An evidence selector does not match the text source file it cites inside the package.</summary>
     public const string C011EvidenceSelectorUnmatched = "C011_EVIDENCE_SELECTOR_UNMATCHED";
 
+    /// <summary>A translation is tagged with its node's own language; it is ignored (package spec §5.4).</summary>
+    public const string C012TranslationSameTag = "C012_TRANSLATION_SAME_TAG";
+
     /// <summary>An envelope was not opened: no key provider or decryptor, or no key it can use (encrypted packages §5.1).</summary>
     public const string E001EncryptedNoKey = "E001_ENCRYPTED_NO_KEY";
 
@@ -114,6 +117,9 @@ public static class DiagnosticCodes
     /// <summary>A package attestation verifies, but its signer has <c>ids</c> in the trust root that do not cover this package id.</summary>
     public const string A010SignerNotForPackage = "A010_SIGNER_NOT_FOR_PACKAGE";
 
+    /// <summary>A signer's ids entry in the trust root names no host or path, so it covers every package under a scheme (attestations §6).</summary>
+    public const string A011SignerScopeWide = "A011_SIGNER_SCOPE_WIDE";
+
     // Members
     /// <summary>A member could not be resolved by the host resolver.</summary>
     public const string R001MemberUnresolved = "R001_MEMBER_UNRESOLVED";
@@ -147,6 +153,9 @@ public static class DiagnosticCodes
     public const string O005StructureCycle = "O005_STRUCTURE_CYCLE";
     /// <summary>An edition group names no member, no edition of its slot as default, or two defaults; the statement is ignored.</summary>
     public const string O006EditionGroupInvalid = "O006_EDITION_GROUP_INVALID";
+
+    /// <summary>A slot lists an edition no signer of its composite covers, so it hides none of its records (package spec §7.4).</summary>
+    public const string O007EditionNotCovered = "O007_EDITION_NOT_COVERED";
 
     // Sidecar indexes
     /// <summary>index.json does not validate against the sidecar schema.</summary>
@@ -182,6 +191,9 @@ public static class DiagnosticCodes
 
     /// <summary>Two edition groups that may leave out records chose different editions, so one left nothing out (package spec §7.4).</summary>
     public const string S013EditionSlotsDisagree = "S013_EDITION_SLOTS_DISAGREE";
+
+    /// <summary>A search's locale list had more than 16 entries, or entries longer than 35 characters; they were dropped (package spec §5.4).</summary>
+    public const string S014LocaleTrimmed = "S014_LOCALE_TRIMMED";
 
     // Creators' terms (contract §15)
     /// <summary>A field of terms is malformed. The package stays valid; the field counts as its strictest value when terms are applied.</summary>
@@ -226,6 +238,7 @@ public static class DiagnosticCodes
         [C009LocaleOrphan] = DiagnosticSeverity.Warning,
         [C010ValidityWindowInvalid] = DiagnosticSeverity.Warning,
         [C011EvidenceSelectorUnmatched] = DiagnosticSeverity.Warning,
+        [C012TranslationSameTag] = DiagnosticSeverity.Warning,
         [E001EncryptedNoKey] = DiagnosticSeverity.Error,
         [E002DecryptionFailed] = DiagnosticSeverity.Error,
         [E003PayloadCorrupt] = DiagnosticSeverity.Error,
@@ -241,6 +254,7 @@ public static class DiagnosticCodes
         [A008PackageDigestMismatch] = DiagnosticSeverity.Error,
         [A009SignatureRequired] = DiagnosticSeverity.Error,
         [A010SignerNotForPackage] = DiagnosticSeverity.Error,
+        [A011SignerScopeWide] = DiagnosticSeverity.Warning,
         [R001MemberUnresolved] = DiagnosticSeverity.Warning,
         [R002MemberDigestMismatch] = DiagnosticSeverity.Error,
         [R003MemberCycle] = DiagnosticSeverity.Error,
@@ -254,6 +268,7 @@ public static class DiagnosticCodes
         [O003RemoteReference] = DiagnosticSeverity.Warning,
         [O005StructureCycle] = DiagnosticSeverity.Warning,
         [O006EditionGroupInvalid] = DiagnosticSeverity.Warning,
+        [O007EditionNotCovered] = DiagnosticSeverity.Info,
         [S001SidecarInvalid] = DiagnosticSeverity.Error,
         [S002SidecarTargetMismatch] = DiagnosticSeverity.Error,
         [S003SidecarStale] = DiagnosticSeverity.Warning,
@@ -267,6 +282,7 @@ public static class DiagnosticCodes
         [S011StateMissing] = DiagnosticSeverity.Warning,
         [S012EditionSlotEmpty] = DiagnosticSeverity.Info,
         [S013EditionSlotsDisagree] = DiagnosticSeverity.Warning,
+        [S014LocaleTrimmed] = DiagnosticSeverity.Info,
         [U001TermsInvalid] = DiagnosticSeverity.Warning,
         [U002TermsLoosened] = DiagnosticSeverity.Warning,
         [U003TermsUnknownValue] = DiagnosticSeverity.Warning,

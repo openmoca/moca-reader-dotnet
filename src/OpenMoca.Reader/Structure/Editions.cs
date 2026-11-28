@@ -190,19 +190,44 @@ public static class Editions
     /// <param name="locale">The priority list; null or empty for none.</param>
     public static string? Choose(EditionSlot slot, IReadOnlyDictionary<string, string?> available, IReadOnlyList<string>? locale)
     {
-        ArgumentNullException.ThrowIfNull(slot);
         ArgumentNullException.ThrowIfNull(available);
-        var ids = slot.Editions.Where(available.ContainsKey).Order(StringComparer.Ordinal).ToList();
+        return Choose(slot, available.ToDictionary(kv => kv.Key, kv => (IReadOnlyList<string>)(kv.Value is null ? [] : [kv.Value]), StringComparer.Ordinal), locale, null);
+    }
+
+    /// <summary>
+    /// Package spec §7.4, "Choosing": as <see cref="Choose(EditionSlot, IReadOnlyDictionary{string, string?}, IReadOnlyList{string}?)"/>,
+    /// with each edition tagged by its <c>language</c> and each of its <c>locales</c>; with no match and no default that
+    /// can be chosen, the edition the composite's own language finds by the same lookup, before the lowest id.
+    /// </summary>
+    /// <param name="slot">The slot.</param>
+    /// <param name="tags">Each edition that can be chosen, by id, with its tags.</param>
+    /// <param name="locale">The priority list; null or empty for none.</param>
+    /// <param name="compositeLanguage">The composite's manifest <c>language</c>, or null.</param>
+    public static string? Choose(EditionSlot slot, IReadOnlyDictionary<string, IReadOnlyList<string>> tags, IReadOnlyList<string>? locale, string? compositeLanguage)
+    {
+        ArgumentNullException.ThrowIfNull(slot);
+        ArgumentNullException.ThrowIfNull(tags);
+        var ids = slot.Editions.Where(tags.ContainsKey).Order(StringComparer.Ordinal).ToList();
         if (ids.Count == 0)
         {
             return null;
         }
 
-        if (LocaleLookup.Lookup(ids.Select(id => (available[id], id)), locale) is { } byLanguage)
+        var tagged = ids.SelectMany(id => tags[id].Where(t => !string.IsNullOrEmpty(t)).Select(t => ((string?)t, id))).ToList();
+        if (LocaleLookup.Lookup(tagged, locale) is { } byLanguage)
         {
             return byLanguage;
         }
 
-        return slot.Default is { } d && available.ContainsKey(d) ? d : ids[0];
+        if (slot.Default is { } d && tags.ContainsKey(d))
+        {
+            return d;
+        }
+
+        return (string.IsNullOrEmpty(compositeLanguage) ? null : LocaleLookup.Lookup(tagged, [compositeLanguage])) ?? ids[0];
     }
+
+    /// <summary>An edition's tags: its manifest language, then each of its locales.</summary>
+    internal static IReadOnlyList<string> TagsOf(string? language, IReadOnlyList<string>? locales) =>
+        [.. new[] { language }.Concat(locales ?? []).OfType<string>().Where(t => t.Length > 0)];
 }

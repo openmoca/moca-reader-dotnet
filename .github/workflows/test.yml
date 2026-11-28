@@ -18,8 +18,8 @@ permissions:
 # The other MOCA repositories, at fixed refs: release tags, or commits while a Spec Change
 # Proposal is in flight; never a branch (moca-spec CONTRIBUTING.md).
 env:
-  MOCA_SPEC_REF: 8053b3372072bd3e89a6076a4b3a9242816f4387  # moca-spec release-0.8.0: #45 to #53, the corpus
-  MOCA_READER_TYPESCRIPT_REF: 9f9c8935fa2e2ab54b844ec8823c55442e8fd514  # moca-reader-typescript release-0.8.0: #45 to #53
+  MOCA_SPEC_REF: 0f09b10f7f128fbcef1fb3ea5cb80a21e4e16929  # moca-spec release-0.8.0: stage 4, the corpus
+  MOCA_READER_TYPESCRIPT_REF: f2cc602e922921ff55ccd9c6f69081b77b192a47  # moca-reader-typescript release-0.8.0: stage 4
   MOCA_TOOLS_REF: 010e4049142c218de2062919b0fe45e595dde4ad  # v0.7.0
 
 jobs:

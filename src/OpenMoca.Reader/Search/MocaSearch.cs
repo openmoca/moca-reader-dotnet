@@ -150,12 +150,23 @@ public sealed class MocaSearch
         // The caller's concepts and scope bind the gate. Ingress may narrow what the backend searches,
         // but can never widen what the caller asked for.
         // Package spec §5.4: a locale is a priority list; an empty one is no locale.
+        // Package spec §5.4: at most 16 entries of at most 35 characters; what is dropped is reported, as a count only.
+        var (trimmed, dropped) = LocaleLookup.Trimmed(options.Locale is { IsEmpty: false } requested ? requested : null);
         var caller = options with
         {
             Concepts = options.Concepts is { Count: > 0 } c ? [.. c] : null,
-            Locale = options.Locale is { IsEmpty: false } locales ? locales : null,
+            Locale = trimmed.Count > 0 ? LocaleRequest.From(trimmed) : null,
         };
         var findings = new DiagnosticBag();
+        if (dropped > 0)
+        {
+            findings.Add(DiagnosticCodes.S014LocaleTrimmed, $"{dropped} locale entr{(dropped == 1 ? "y was" : "ies were")} dropped (at most {LocaleLookup.MaxEntries} entries of at most {LocaleLookup.MaxTagLength} characters)");
+        }
+
+        // Contract §9.2, "Language first": with localeMode first and no bound from the host, the search bounds the
+        // candidates it examines (at least 1,000, or the limit), so a rare language never reads the backend to its end.
+        int? bound = _maxCandidates ?? (caller.Locale is not null && caller.LocaleMode == LocaleMode.First ? Math.Max(FirstBound, caller.Limit) : null);
+
         // Contract §9: an upTo that no loaded reading order places limits nothing, and never silently.
         if (caller.UpTo is { } upTo)
         {
@@ -187,12 +198,12 @@ public sealed class MocaSearch
 
         // Contract §9.2 step 5.4: which representations steps 5.1 to 5.3 keep, worked out once per call.
         var eligible = new Eligibility(now, index, caller.IncludeAll, _audiences, _allowUnlabelled);
-        var (fetch, filters) = Plan(request, caller, now, index, loaded, composition, eligible);
+        var (fetch, filters) = Plan(request, caller, now, index, loaded, composition, eligible, bound);
         // Contract §15.3–15.4: each node's resolved terms, and which packages are closed or hidden for the request.
         var resolver = caller.Terms is { } termsRequest ? ResolverFor(termsRequest, composition, view) : null;
         // Contract §9.2, "Filters come before the limit": ask again, for more each time, until limit records pass the
         // gate or the backend has no more.
-        for (var size = fetch; ; size = Next(size))
+        for (var size = fetch; ; size = Next(size, bound))
         {
             var hits = await _backend.SearchAsync(effectiveQuery, size, filters, cancellationToken).ConfigureAwait(false);
             // Contract §9.4: a store search loads the states of the hits' packages and of the packages composing them.
@@ -244,12 +255,14 @@ public sealed class MocaSearch
                 ? passed.Count(r => LocaleGroup(r, caller.Locale) == 0) >= caller.Limit
                 : passed.Count >= caller.Limit;
             var done = enough || hits.Count < size;
-            var truncated = !done && _maxCandidates is { } max && size >= max;
+            var truncated = !done && bound is { } max && size >= max;
             if (done || truncated)
             {
                 if (truncated)
                 {
-                    findings.Add(DiagnosticCodes.S010SearchTruncated, $"stopped at maxCandidates {_maxCandidates} with {passed.Count} of {caller.Limit} records");
+                    findings.Add(DiagnosticCodes.S010SearchTruncated, _maxCandidates is not null
+                        ? $"stopped at maxCandidates {_maxCandidates} with {passed.Count} of {caller.Limit} records"
+                        : $"localeMode first stopped at {bound} candidates with {passed.Count} of {caller.Limit} records");
                 }
 
                 // Contract §15.4: the records the terms gate removed, by reason, and how many were from hidden packages.
@@ -404,14 +417,17 @@ public sealed class MocaSearch
     }
 
     /// <summary>The next, larger request: double, up to the host's bound.</summary>
-    private int Next(int size)
+    private static int Next(int size, int? bound)
     {
         var doubled = size > int.MaxValue / 2 ? int.MaxValue : size * 2;
-        return _maxCandidates is { } max ? Math.Min(doubled, max) : doubled;
+        return bound is { } max ? Math.Min(doubled, max) : doubled;
     }
 
+    /// <summary>Contract §9.2: the default bound on the candidates a <c>localeMode</c> first search examines.</summary>
+    public const int FirstBound = 1000;
+
     private (int Fetch, SearchFilters Filters) Plan(SearchOptions request, SearchOptions caller, DateTimeOffset now, RelationIndex index,
-        Dictionary<string, PackageResult> loaded, CompositionIndex composition, Eligibility eligible)
+        Dictionary<string, PackageResult> loaded, CompositionIndex composition, Eligibility eligible, int? bound)
     {
         // Contract §9.5: for a store search, whether any package in the store binds members, from the cached index.
         var composed = _library is not null ? composition.HasBindings : _source!.Index.HasBindings;
@@ -458,7 +474,7 @@ public sealed class MocaSearch
         var first = pushdown && !localeHeld && !folds && !moded && _hooks.Egress is null && request.UpTo is null && !(composed && concepts is not null)
             ? request.Limit
             : (int)Math.Min((long)request.Limit * _overfetch, int.MaxValue);
-        return (Math.Max(1, _maxCandidates is { } max ? Math.Min(first, max) : first), filters);
+        return (Math.Max(1, bound is { } max ? Math.Min(first, max) : first), filters);
     }
 
     /// <summary>
@@ -589,15 +605,8 @@ public sealed class MocaSearch
                 continue;
             }
 
-            var under = composer.Under(record.Package.Digest);
-            foreach (var (slot, available) in composer.Slots)
+            foreach (var (slot, available, holding) in composer.SlotsFor(record.Package.Digest))
             {
-                var holding = available.Where(kv => under.Contains(kv.Value.Digest)).Select(kv => kv.Key).ToList();
-                if (holding.Count == 0)
-                {
-                    continue;
-                }
-
                 var chosen = Choice(composer, slot, available, locale, round);
                 if (chosen is null || holding.Contains(chosen, StringComparer.Ordinal))
                 {
@@ -630,16 +639,9 @@ public sealed class MocaSearch
                 continue;
             }
 
-            var under = other.Under(digest);
-            foreach (var (s, available) in other.Slots)
+            foreach (var (s, available, holding) in other.SlotsFor(digest))
             {
                 if (ReferenceEquals(other, composer) && s.Iri == slot.Iri)
-                {
-                    continue;
-                }
-
-                var holding = available.Where(kv => under.Contains(kv.Value.Digest)).Select(kv => kv.Key).ToList();
-                if (holding.Count == 0)
                 {
                     continue;
                 }
@@ -660,10 +662,10 @@ public sealed class MocaSearch
         var key = $"{composer.Digest}\u0000{slot.Iri}";
         if (!round.Choices.TryGetValue(key, out var chosen))
         {
-            var languages = available
+            var tags = available
                 .Where(kv => composer.MembersUnder(kv.Value.Digest).Any(d => CanReturn(d, round)))
-                .ToDictionary(kv => kv.Key, kv => kv.Value.Language, StringComparer.Ordinal);
-            chosen = OpenMoca.Reader.Structure.Editions.Choose(slot, languages, locale);
+                .ToDictionary(kv => kv.Key, kv => OpenMoca.Reader.Structure.Editions.TagsOf(kv.Value.Language, kv.Value.Locales), StringComparer.Ordinal);
+            chosen = OpenMoca.Reader.Structure.Editions.Choose(slot, tags, locale, composer.Language);
             round.Choices[key] = chosen;
         }
 

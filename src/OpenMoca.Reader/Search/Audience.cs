@@ -16,8 +16,9 @@ public static class Audience
     /// <summary>The label and whether it is malformed, for a node representation.</summary>
     public static (string? Label, bool Invalid) Of(ContentNode node, Representation rep)
     {
-        var source = rep.Moca.ContainsKey("audience") ? rep.Moca : node.Representations.Count > 0 ? node.Representations[0].Moca : null;
-        if (source is null || !source.ContainsKey("audience"))
+        // Package spec §5.4: through the same rule as every other inherited key.
+        var source = Content.Inheritance.SourceOf(node, rep, "audience").Moca;
+        if (!source.ContainsKey("audience"))
         {
             return (null, false);
         }

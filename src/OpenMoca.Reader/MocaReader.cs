@@ -20,7 +20,7 @@ namespace OpenMoca.Reader;
 public static partial class MocaReader
 {
     /// <summary>The specification version this Reader implements, <c>major.minor</c> (package spec §14).</summary>
-    public const string MocaVersion = "0.7";
+    public const string MocaVersion = "0.8";
 
     private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
 
@@ -256,6 +256,7 @@ public static partial class MocaReader
         }
 
         CheckRelationAuthority(result, diagnostics);
+        CheckEditionAuthority(result, diagnostics);
         // Contract §15.1–15.2: the terms as written, their problems, and who stated them.
         if (result.PendingTermsProblems is { } problems)
         {
@@ -391,6 +392,12 @@ public static partial class MocaReader
                 {
                     result.Signers.Add(signer!);
                     result.RelationScopes.AddRange(sig.Ids);
+                    // Attestations §6: an entry that names no host or path lets the signer speak for every package
+                    // under a scheme.
+                    foreach (var id in sig.Ids.Where(i => SchemeOnly().IsMatch(i)))
+                    {
+                        diagnostics.Add(DiagnosticCodes.A011SignerScopeWide, $"{signer}'s ids entry \"{id}\" names no host or path, so it covers every package under that scheme", file);
+                    }
                 }
 
                 continue;
@@ -515,6 +522,26 @@ public static partial class MocaReader
         record.Reason = reason;
         diagnostics.Add(DiagnosticCodes.A002AttestationInvalid, reason, file);
     }
+
+    /// <summary>
+    /// Package spec §7.4, "Authority": a slot hides an edition's records only when a signer of the composite covers the
+    /// edition's id. An edition it does not cover is reported (O007, info): the slot groups it and hides none of its
+    /// records, unless the host allows unsigned relations.
+    /// </summary>
+    internal static void CheckEditionAuthority(PackageResult result, DiagnosticBag diagnostics)
+    {
+        foreach (var slot in result.Structure?.Slots ?? [])
+        {
+            foreach (var id in slot.Editions.Where(id => !TrustRoot.ScopeCovers(result.RelationScopes, id)))
+            {
+                diagnostics.Add(DiagnosticCodes.O007EditionNotCovered,
+                    $"{slot.Iri} lists the edition {id}, which no signer of this package covers, so the slot groups it and hides none of its records", "structure.ttl");
+            }
+        }
+    }
+
+    [System.Text.RegularExpressions.GeneratedRegex(@"\A[A-Za-z][A-Za-z0-9+.\-]*:(//)?\z")]
+    private static partial System.Text.RegularExpressions.Regex SchemeOnly();
 
     // Package spec §7.2: supersedes and conflictsWith take effect only when a signer may speak for the target.
     internal static void CheckRelationAuthority(PackageResult result, DiagnosticBag diagnostics)

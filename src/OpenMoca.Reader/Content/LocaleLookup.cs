@@ -7,13 +7,34 @@ namespace OpenMoca.Reader.Content;
 /// </summary>
 public static class LocaleLookup
 {
+    /// <summary>Package spec §5.4: a priority list keeps at most this many entries.</summary>
+    public const int MaxEntries = 16;
+
+    /// <summary>Package spec §5.4: a longer entry is dropped (RFC 5646 §4.4.1 suggests 35 characters).</summary>
+    public const int MaxTagLength = 35;
+
     /// <summary>
-    /// A request for a locale as a priority list (package spec §5.4): the non-empty entries, in order. Null, or a list
-    /// with no non-empty entry, is no request.
+    /// A request for a locale as a priority list (package spec §5.4): the non-empty entries of at most 35 characters, in
+    /// order, at most 16 of them. Null, or a list with no such entry, is no request.
     /// </summary>
     /// <param name="locale">The caller's tags, most preferred first.</param>
-    public static IReadOnlyList<string> List(IEnumerable<string?>? locale) =>
-        locale is null ? [] : [.. locale.Where(l => !string.IsNullOrEmpty(l)).Select(l => l!)];
+    public static IReadOnlyList<string> List(IEnumerable<string?>? locale) => Trimmed(locale).List;
+
+    /// <summary>As <see cref="List"/>, with how many entries were dropped (for <c>S014</c>).</summary>
+    /// <param name="locale">The caller's tags, most preferred first.</param>
+    public static (IReadOnlyList<string> List, int Dropped) Trimmed(IEnumerable<string?>? locale)
+    {
+        var all = locale is null ? [] : locale.Where(l => !string.IsNullOrEmpty(l)).Select(l => l!).ToList();
+        var list = all.Where(l => l.Length <= MaxTagLength).Take(MaxEntries).ToList();
+        return (list, all.Count - list.Count);
+    }
+
+    /// <summary>The script subtag of a lower-cased tag (its second subtag when it is four letters), or null.</summary>
+    private static string? ScriptOf(string lower)
+    {
+        var parts = lower.Split('-');
+        return parts.Length > 1 && parts[1].Length == 4 && parts[1].All(char.IsAsciiLetter) ? parts[1] : null;
+    }
 
     /// <summary>
     /// Package spec §5.4: for each entry of the priority list, and each truncation of it, the candidate whose tag
@@ -31,6 +52,9 @@ public static class LocaleLookup
         var tagged = candidates.Where(c => !string.IsNullOrEmpty(c.Tag)).Select(c => (Lower: c.Tag!.ToLowerInvariant(), c.Value)).ToList();
         foreach (var range in List(locale))
         {
+            // Package spec §5.4: the sibling step is MOCA's addition to RFC 4647; when the entry names a script, a tag
+            // in another script is not taken by it.
+            var script = ScriptOf(range.ToLowerInvariant());
             foreach (var prefix in Truncations(range))
             {
                 foreach (var c in tagged)
@@ -41,7 +65,8 @@ public static class LocaleLookup
                     }
                 }
 
-                var longer = tagged.Where(c => c.Lower.StartsWith(prefix + "-", StringComparison.Ordinal))
+                var longer = tagged.Where(c => c.Lower.StartsWith(prefix + "-", StringComparison.Ordinal)
+                        && (script is null || ScriptOf(c.Lower) is not { } other || other == script))
                     .OrderBy(c => c.Lower, StringComparer.Ordinal)
                     .Select(c => c.Value)
                     .FirstOrDefault();
