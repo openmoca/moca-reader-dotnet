@@ -333,7 +333,7 @@ internal sealed class DirectorySource(string root, ReaderLimits? limits = null) 
         }
 
         BeforeOpen?.Invoke(file.FullName);
-        var bytes = File.ReadAllBytes(file.FullName);
+        var bytes = ReadRegularFile(file.FullName, path);
         _read += bytes.Length;
         if (_read > _limits.MaxBytes)
         {
@@ -341,6 +341,42 @@ internal sealed class DirectorySource(string root, ReaderLimits? limits = null) 
         }
 
         return bytes;
+    }
+
+    /// <summary>
+    /// Reads one listed file without following a link swapped in after its last check. .NET has no way to open without
+    /// following a link, so the file is opened once and the open handle is compared with the path, which is never
+    /// followed: on Unix with <c>fstat</c> against <c>lstat</c>, on Windows by volume and file index. When they are not
+    /// the same regular file, the read is refused. The bytes come from the handle that was checked.
+    /// </summary>
+    private static byte[] ReadRegularFile(string fullPath, string path)
+    {
+        using var handle = File.OpenHandle(fullPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        if (!FileIdentity.IsSameRegularFile(fullPath, handle))
+        {
+            throw new IOException($"{path} is no longer a regular file");
+        }
+
+        var length = RandomAccess.GetLength(handle);
+        if (length > int.MaxValue)
+        {
+            throw new IOException($"{path} is too large to read");
+        }
+
+        var bytes = new byte[length];
+        var offset = 0;
+        while (offset < bytes.Length)
+        {
+            var n = RandomAccess.Read(handle, bytes.AsSpan(offset), offset);
+            if (n == 0)
+            {
+                break;
+            }
+
+            offset += n;
+        }
+
+        return offset == bytes.Length ? bytes : bytes[..offset];
     }
 
     private List<PackageEntry> Walk()

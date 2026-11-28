@@ -1,3 +1,4 @@
+using Microsoft.Win32.SafeHandles;
 using System.Runtime.InteropServices;
 
 namespace OpenMoca.Reader.Sources;
@@ -42,6 +43,63 @@ internal static partial class UnixFileType
     // The runtime's FileStatus: Flags (int32), then Mode (int32). The buffer is larger than the struct.
     [DllImport("libSystem.Native", EntryPoint = "SystemNative_LStat")]
     private static extern int LStat([MarshalAs(UnmanagedType.LPUTF8Str)] string path, [Out] byte[] status);
+
+    [DllImport("libSystem.Native", EntryPoint = "SystemNative_FStat")]
+    private static extern int FStat(SafeFileHandle fd, [Out] byte[] status);
+
+    // FileStatus's access time (seconds and nanoseconds, after Flags, Mode, Uid, Gid and Size) is left out of the
+    // comparison: another reader can change it between the two calls. Every other field, the device and inode
+    // included, must be equal.
+    private const int AccessTimeStart = 24;
+    private const int AccessTimeEnd = 40;
+
+    private static bool? _sameFileUnavailable;
+
+    private static bool SameStatus(byte[] a, byte[] b) =>
+        a.AsSpan(0, AccessTimeStart).SequenceEqual(b.AsSpan(0, AccessTimeStart))
+        && a.AsSpan(AccessTimeEnd).SequenceEqual(b.AsSpan(AccessTimeEnd));
+
+    private static bool? Compare(string path, SafeFileHandle handle)
+    {
+        var named = new byte[512];
+        var opened = new byte[512];
+        if (LStat(path, named) != 0 || FStat(handle, opened) != 0)
+        {
+            return false;
+        }
+
+        return (BitConverter.ToInt32(named, 4) & TypeMask) == Regular && SameStatus(named, opened);
+    }
+
+    /// <summary>
+    /// Whether the path, not followed, is a regular file and is the file the handle has open (<c>lstat</c> against
+    /// <c>fstat</c>); null when that cannot be told here. The comparison is trusted only after it says yes for a known
+    /// file opened by this process.
+    /// </summary>
+    public static bool? IsSameRegularFile(string path, SafeFileHandle handle)
+    {
+        if (_unavailable)
+        {
+            return null;
+        }
+
+        try
+        {
+            if (_sameFileUnavailable is null)
+            {
+                var known = typeof(object).Assembly.Location;
+                using var probe = File.OpenHandle(known, FileMode.Open, FileAccess.Read, FileShare.Read);
+                _sameFileUnavailable = Compare(known, probe) != true;
+            }
+
+            return _sameFileUnavailable == true ? null : Compare(path, handle);
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or MarshalDirectiveException or IOException or UnauthorizedAccessException)
+        {
+            _sameFileUnavailable = true;
+            return null;
+        }
+    }
 
     /// <summary>True when the path is known to be a pipe, device or socket; false when it is not, or cannot be told.</summary>
     public static bool IsSpecial(string path)

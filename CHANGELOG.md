@@ -149,6 +149,13 @@ translation inherits, edition groups and `node.locale` for a node in its own lan
 - **`PackageResult.LocaleCoverage`** (Reader interface §4): for each language, how many nodes have a representation in
   it, and of how many (`LocaleCount`). Unit test in `LanguagePackageTests`.
 
+### Fixed (directory source)
+
+- **A file swapped for a symbolic link between its last check and the read** is no longer followed. The directory
+  source checked the path, then read it by path. It now opens the file once and compares the open handle with the
+  path, which is never followed (`fstat` against `lstat` through the runtime's own shim on Unix; volume and file index
+  on Windows), and reads from the handle it checked. Tests in `DirectorySourceTests`.
+
 ## [0.7.0] - 2026-11-15
 
 For moca-spec 0.7.0 ([moca-spec#5](https://github.com/openmoca/moca-spec/issues/5) and

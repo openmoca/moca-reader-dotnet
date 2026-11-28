@@ -117,6 +117,30 @@ public sealed class DirectorySourceTests : IDisposable
         }
     }
 
+    /// <summary>
+    /// The handle is compared with the path by identity, not only by "is it a link": a path replaced by another regular
+    /// file after the open (a link swapped in and then out again) is not the open file.
+    /// </summary>
+    [Fact]
+    public void IsSameRegularFile_ComparesTheOpenFileWithThePath()
+    {
+        WritePackage();
+        var path = Path.Combine(_dir, "content", "a.md");
+        using (var handle = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete))
+        {
+            Assert.True(FileIdentity.IsSameRegularFile(path, handle));
+            Assert.False(FileIdentity.IsSameRegularFile(Path.Combine(_dir, "moca.json"), handle));
+            Assert.False(FileIdentity.IsSameRegularFile(Path.Combine(_dir, "content"), handle));
+            if (!OperatingSystem.IsWindows())
+            {
+                // Windows does not let a file with an open handle be replaced.
+                File.Move(path, Path.Combine(_dir, "moved.md"));
+                File.WriteAllText(path, "---\ntype: Note\n---\n");
+                Assert.False(FileIdentity.IsSameRegularFile(path, handle));
+            }
+        }
+    }
+
     [Fact]
     public void Read_ARegularFile_IsStillRead()
     {
