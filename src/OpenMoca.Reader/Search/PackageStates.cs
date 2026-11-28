@@ -44,23 +44,59 @@ public interface IPackageStateSource
 /// concept, the concepts on any reading order, and each package by id. It holds no reviews, terms, contests or
 /// structure, so it is much smaller than the states.
 /// </summary>
+/// <remarks>
+/// For each package the index keeps a fingerprint of what it took from that package's state (<see cref="Agrees"/>). A
+/// search compares every state it loads with it; a state that disagrees is used to correct the index for that search
+/// (counted in <see cref="ReaderTelemetry.IndexStaleMetric"/>), never ignored. A host keeps its index current with
+/// <see cref="With"/> and <see cref="Without"/> when it adds, replaces or removes a state (after re-establishing trust,
+/// <see cref="PackageState.WithTrust"/>), or builds it again. A search sees a change it was not told of only when it
+/// loads that package's state.
+/// </remarks>
 public sealed class StoreIndex
 {
+    private readonly List<Entry> _entries;
+    private readonly Dictionary<string, int> _order;
     private readonly Dictionary<string, List<string>> _composersByMember;
     private readonly HashSet<string> _placed;
     private readonly Dictionary<string, List<(string Version, string Digest)>> _byId;
-    private readonly Dictionary<string, int> _order;
 
-    private StoreIndex(RelationIndex relations, bool allowUnsignedRelations, bool hasBindings, Dictionary<string, List<string>> composersByMember,
-        HashSet<string> placed, Dictionary<string, List<(string, string)>> byId, Dictionary<string, int> order)
+    private StoreIndex(List<Entry> entries, bool allowUnsignedRelations)
     {
-        Relations = relations;
+        _entries = entries;
         AllowUnsignedRelations = allowUnsignedRelations;
-        HasBindings = hasBindings;
-        _composersByMember = composersByMember;
-        _placed = placed;
-        _byId = byId;
-        _order = order;
+        _order = new Dictionary<string, int>(entries.Count, StringComparer.Ordinal);
+        _byId = new Dictionary<string, List<(string, string)>>(StringComparer.Ordinal);
+        _composersByMember = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+        _placed = new HashSet<string>(StringComparer.Ordinal);
+        var relations = new List<(string Self, string Type, string? TargetId, string? TargetVersion)>();
+        foreach (var entry in entries)
+        {
+            _order[entry.Digest] = _order.Count;
+            if (!_byId.TryGetValue(entry.Id, out var versions))
+            {
+                versions = [];
+                _byId[entry.Id] = versions;
+            }
+
+            versions.Add((entry.Version, entry.Digest));
+            var self = $"{entry.Id}@{entry.Version}";
+            relations.AddRange(entry.Relations.Select(r => (self, r.Type, r.TargetId, r.TargetVersion)));
+            HasBindings |= entry.Binds;
+            foreach (var member in entry.Members)
+            {
+                if (!_composersByMember.TryGetValue(member, out var list))
+                {
+                    list = [];
+                    _composersByMember[member] = list;
+                }
+
+                list.Add(entry.Digest);
+            }
+
+            _placed.UnionWith(entry.Places);
+        }
+
+        Relations = RelationsOf(relations, _byId);
     }
 
     /// <summary>Package-level relation effects among the indexed packages, as <see cref="PackageState.RelationIndexOf"/>.</summary>
@@ -73,7 +109,7 @@ public sealed class StoreIndex
     public bool HasBindings { get; }
 
     /// <summary>How many packages are indexed.</summary>
-    public int Count => _order.Count;
+    public int Count => _entries.Count;
 
     /// <summary>
     /// Builds the index from every state, reading each once and keeping none: relations a signer may make (or every
@@ -84,63 +120,71 @@ public sealed class StoreIndex
     public static StoreIndex Build(IEnumerable<PackageState> states, bool allowUnsignedRelations)
     {
         ArgumentNullException.ThrowIfNull(states);
-        var order = new Dictionary<string, int>(StringComparer.Ordinal);
-        var byId = new Dictionary<string, List<(string, string)>>(StringComparer.Ordinal);
-        var relations = new List<(string Self, string Type, string? TargetId, string? TargetVersion)>();
-        var composersByMember = new Dictionary<string, List<string>>(StringComparer.Ordinal);
-        var placed = new HashSet<string>(StringComparer.Ordinal);
-        var hasBindings = false;
+        var entries = new List<Entry>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
         foreach (var state in states)
         {
             ArgumentNullException.ThrowIfNull(state, nameof(states));
-            if (!order.TryAdd(state.Digest, order.Count))
+            if (!seen.Add(state.Digest))
             {
                 throw new ArgumentException($"two package states have the digest {state.Digest}", nameof(states));
             }
 
-            if (!byId.TryGetValue(state.Id, out var versions))
-            {
-                versions = [];
-                byId[state.Id] = versions;
-            }
-
-            versions.Add((state.Version, state.Digest));
-            foreach (var relation in state.Relations.OfType<JsonObject>())
-            {
-                var targetId = JsonValues.StringOf(relation["target"]);
-                // Package spec §7.2: only relations a signer of the package may make take effect.
-                if (!allowUnsignedRelations && !TrustRoot.ScopeCovers(state.RelationScopes, targetId))
-                {
-                    continue;
-                }
-
-                relations.Add(($"{state.Id}@{state.Version}", JsonValues.StringOf(relation["type"]) ?? "", targetId, JsonValues.StringOf(relation["version"])));
-            }
-
-            if (state.Composition is { } composition)
-            {
-                var composer = new Composer(state.Digest, composition);
-                hasBindings |= composer.HasBindings;
-                foreach (var member in composer.MemberDigests)
-                {
-                    if (!composersByMember.TryGetValue(member, out var list))
-                    {
-                        list = [];
-                        composersByMember[member] = list;
-                    }
-
-                    list.Add(state.Digest);
-                }
-            }
-
-            foreach (var concept in state.ReadingOrder?.Positions.Keys ?? [])
-            {
-                placed.Add(concept);
-            }
+            entries.Add(Entry.Of(state, allowUnsignedRelations));
         }
 
-        return new StoreIndex(RelationsOf(relations, byId), allowUnsignedRelations, hasBindings, composersByMember, placed, byId, order);
+        return new StoreIndex(entries, allowUnsignedRelations);
     }
+
+    /// <summary>
+    /// A new index with this state added, or in place of the state with its digest (keeping that package's place in the
+    /// order). This index is unchanged. Linear in the indexed packages and their relations, as <see cref="Build"/> is,
+    /// without reading any other state.
+    /// </summary>
+    public StoreIndex With(PackageState state)
+    {
+        ArgumentNullException.ThrowIfNull(state);
+        var entry = Entry.Of(state, AllowUnsignedRelations);
+        var entries = new List<Entry>(_entries);
+        if (_order.TryGetValue(state.Digest, out var i))
+        {
+            entries[i] = entry;
+        }
+        else
+        {
+            entries.Add(entry);
+        }
+
+        return new StoreIndex(entries, AllowUnsignedRelations);
+    }
+
+    /// <summary>A new index without the package with this digest; this index when it holds none. This index is unchanged.</summary>
+    public StoreIndex Without(string digest)
+    {
+        ArgumentNullException.ThrowIfNull(digest);
+        return _order.TryGetValue(digest, out var i)
+            ? new StoreIndex([.. _entries.Where((_, j) => j != i)], AllowUnsignedRelations)
+            : this;
+    }
+
+    /// <summary>
+    /// Whether the index took from this package what <paramref name="state"/> gives now: its id, version, the relations
+    /// that take effect, its members and bindings, and its reading order's concepts, compared by fingerprint. False when
+    /// the package is not indexed.
+    /// </summary>
+    public bool Agrees(PackageState state)
+    {
+        ArgumentNullException.ThrowIfNull(state);
+        return _order.TryGetValue(state.Digest, out var i)
+            && _entries[i].Fingerprint == Entry.Of(state, AllowUnsignedRelations).Fingerprint;
+    }
+
+    /// <summary>
+    /// The fingerprint of what the index took from a package's state, a SHA-256 in lowercase hexadecimal; null when the
+    /// package is not indexed. A host may keep it beside the state to find states its index has not seen.
+    /// </summary>
+    public string? FingerprintOf(string digest) =>
+        _order.TryGetValue(digest, out var i) ? _entries[i].Fingerprint : null;
 
     // The same effects, in the same order, as the scan over every pair of packages it replaces.
     internal static RelationIndex RelationsOf(List<(string Self, string Type, string? TargetId, string? TargetVersion)> relations,
@@ -197,6 +241,23 @@ public sealed class StoreIndex
     /// <summary>The digests of the indexed packages that compose a member, at any depth.</summary>
     internal IReadOnlyList<string> ComposersOf(string digest) => _composersByMember.GetValueOrDefault(digest) ?? [];
 
+    /// <summary>
+    /// The digests of the indexed packages whose relations act on a package (<c>supersededBy</c>, <c>contestedBy</c>):
+    /// a store search needs their states too, so the effects come from the states it loaded (Reader contract §9.4).
+    /// </summary>
+    internal IEnumerable<string> ActingOn(string digest)
+    {
+        if (!_order.TryGetValue(digest, out var i))
+        {
+            return [];
+        }
+
+        var key = $"{_entries[i].Id}@{_entries[i].Version}";
+        return (Relations.Superseded.GetValueOrDefault(key) ?? []).Concat(Relations.Contested.GetValueOrDefault(key) ?? [])
+            .SelectMany(DigestsNamed)
+            .Where(d => d != digest);
+    }
+
     /// <summary>Whether any indexed package's reading order places a concept (for <c>S008</c>).</summary>
     internal bool Places(string concept) => _placed.Contains(concept);
 
@@ -231,6 +292,64 @@ public sealed class StoreIndex
                     yield return digest;
                 }
             }
+        }
+    }
+
+    /// <summary>What the index takes from one package's state, and its fingerprint.</summary>
+    private sealed record Entry(string Digest, string Id, string Version, List<(string Type, string? TargetId, string? TargetVersion)> Relations,
+        List<string> Members, bool Binds, List<string> Places, string Fingerprint)
+    {
+        public static Entry Of(PackageState state, bool allowUnsignedRelations)
+        {
+            var relations = new List<(string, string?, string?)>();
+            foreach (var relation in state.Relations.OfType<JsonObject>())
+            {
+                var targetId = JsonValues.StringOf(relation["target"]);
+                // Package spec §7.2: only relations a signer of the package may make take effect.
+                if (!allowUnsignedRelations && !TrustRoot.ScopeCovers(state.RelationScopes, targetId))
+                {
+                    continue;
+                }
+
+                relations.Add((JsonValues.StringOf(relation["type"]) ?? "", targetId, JsonValues.StringOf(relation["version"])));
+            }
+
+            var members = new List<string>();
+            var binds = false;
+            if (state.Composition is { } composition)
+            {
+                var composer = new Composer(state.Digest, composition);
+                binds = composer.HasBindings;
+                members.AddRange(composer.MemberDigests);
+            }
+
+            var places = (state.ReadingOrder?.Positions.Keys ?? []).Order(StringComparer.Ordinal).ToList();
+            return new Entry(state.Digest, state.Id, state.Version, relations, members, binds, places,
+                FingerprintOf(state.Id, state.Version, relations, members, binds, places));
+        }
+
+        // A length-prefixed text of every field, so no two different entries share it, hashed.
+        private static string FingerprintOf(string id, string version, List<(string Type, string? TargetId, string? TargetVersion)> relations,
+            List<string> members, bool binds, List<string> places)
+        {
+            var text = new System.Text.StringBuilder();
+            void Add(string? value) => text.Append(value is null ? "-1:" : $"{value.Length}:{value}");
+            Add(id);
+            Add(version);
+            text.Append(relations.Count).Append('|');
+            foreach (var (type, targetId, targetVersion) in relations)
+            {
+                Add(type);
+                Add(targetId);
+                Add(targetVersion);
+            }
+
+            text.Append(members.Count).Append('|');
+            members.ForEach(Add);
+            text.Append(binds ? 'b' : 'n');
+            text.Append(places.Count).Append('|');
+            places.ForEach(Add);
+            return PackageDigest.Sha256Hex(System.Text.Encoding.UTF8.GetBytes(text.ToString()));
         }
     }
 }

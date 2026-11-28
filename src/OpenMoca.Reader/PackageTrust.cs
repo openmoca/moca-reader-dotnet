@@ -29,33 +29,39 @@ public static partial class PackageTrust
     private static partial Regex Hex64();
 
     /// <summary>
-    /// The trust state under a trust root at a time. A convenience for <see cref="Evaluate(ReadOnlyMemory{byte}, IReadOnlyDictionary{string, string}, IReadOnlyDictionary{string, byte[]}, ReadOptions?)"/>
+    /// The trust state under a trust root at a time. A convenience for <see cref="Evaluate(string, ReadOnlyMemory{byte}, IReadOnlyDictionary{string, string}, IReadOnlyDictionary{string, byte[]}, ReadOptions?)"/>
     /// with default options.
     /// </summary>
+    /// <param name="digest">The package digest the store keeps for the package (<c>sha256:</c> and 64 lowercase hexadecimal digits).</param>
     /// <param name="manifest">The bytes of <c>moca.json</c>, exactly as in the package.</param>
     /// <param name="fileDigests">Every file outside <c>attestations/</c>, by package path, with its lowercase hexadecimal SHA-256.</param>
     /// <param name="attestations">Every file under <c>attestations/</c>, by package path, with its bytes.</param>
     /// <param name="trustRoot">The host's trust root; null makes every attestation unverifiable (A003).</param>
     /// <param name="at">The time to evaluate at, for key expiry and review dates.</param>
-    public static TrustState Evaluate(ReadOnlyMemory<byte> manifest, IReadOnlyDictionary<string, string> fileDigests,
+    public static TrustState Evaluate(string digest, ReadOnlyMemory<byte> manifest, IReadOnlyDictionary<string, string> fileDigests,
         IReadOnlyDictionary<string, byte[]> attestations, TrustRoot? trustRoot, DateTimeOffset at) =>
-        Evaluate(manifest, fileDigests, attestations, new ReadOptions { TrustRoot = trustRoot, Clock = () => at });
+        Evaluate(digest, manifest, fileDigests, attestations, new ReadOptions { TrustRoot = trustRoot, Clock = () => at });
 
     /// <summary>
-    /// The trust state under the options' trust root at the options' clock, with its dates (<see cref="TrustState.TrustedFrom"/>,
-    /// <see cref="TrustState.TrustedUntil"/>). Never throws for what the package holds: a manifest that is not JSON gives a
-    /// state with <c>M001</c> and no signers.
+    /// The trust state under the options' trust root at the options' clock, read once, with its dates
+    /// (<see cref="TrustState.TrustedFrom"/>, <see cref="TrustState.StateChangesAt"/>, <see cref="TrustState.SignedUntil"/>).
+    /// Never throws for what the package holds: a manifest that is not JSON gives a state with <c>M001</c>, and one that
+    /// is JSON but not an object a state with <c>M002</c>, each with no signers.
     /// </summary>
+    /// <param name="digest">The package digest the store keeps for the package (<c>sha256:</c> and 64 lowercase hexadecimal
+    /// digits). The file digests must reproduce it.</param>
     /// <param name="manifest">The bytes of <c>moca.json</c>, exactly as in the package. Its SHA-256 must be the one <paramref name="fileDigests"/> gives it.</param>
     /// <param name="fileDigests">Every file outside <c>attestations/</c>, by package path, with its lowercase hexadecimal SHA-256: the package's <see cref="PackageResult.FileDigests"/>.</param>
     /// <param name="attestations">Every file under <c>attestations/</c>, by package path, with its bytes.</param>
     /// <param name="options">The trust root, Sigstore verifier, clock, limits, strict mode and <c>requireSignature</c>; null for defaults.</param>
     /// <exception cref="ArgumentException">The inputs do not describe one package: a digest that is not SHA-256 hex, a
-    /// path in the wrong map, no <c>moca.json</c>, or a manifest whose bytes do not match its digest. These are a store's
-    /// errors, not the package's.</exception>
-    public static TrustState Evaluate(ReadOnlyMemory<byte> manifest, IReadOnlyDictionary<string, string> fileDigests,
+    /// path in the wrong map, no <c>moca.json</c>, a manifest whose bytes do not match its digest, or file digests that
+    /// do not reproduce <paramref name="digest"/>. These are a store's errors, not the package's, so they are never
+    /// reported as tampering (<c>A008</c>).</exception>
+    public static TrustState Evaluate(string digest, ReadOnlyMemory<byte> manifest, IReadOnlyDictionary<string, string> fileDigests,
         IReadOnlyDictionary<string, byte[]> attestations, ReadOptions? options = null)
     {
+        ArgumentNullException.ThrowIfNull(digest);
         ArgumentNullException.ThrowIfNull(fileDigests);
         ArgumentNullException.ThrowIfNull(attestations);
         options ??= new ReadOptions();
@@ -79,25 +85,41 @@ public static partial class PackageTrust
             throw new ArgumentException("the manifest's bytes do not match the digest given for moca.json", nameof(manifest));
         }
 
+        // Package spec §6.2: the package digest is the SHA-256 of the manifest of file digests. A store's file digests
+        // that do not reproduce its own package digest are the store's fault, found here before any attestation is read.
+        var computed = $"sha256:{PackageDigest.Sha256Hex(Encoding.UTF8.GetBytes(PackageDigest.ManifestText(digests)))}";
+        if (computed != digest)
+        {
+            throw new ArgumentException($"the file digests give the package digest {computed}, not the stored {digest}", nameof(fileDigests));
+        }
+
+        // The clock is read once: At is the instant every check used.
         var at = options.Clock();
+        options = options with { Clock = () => at };
         using var activity = ReaderTelemetry.Source.StartActivity(ReaderTelemetry.PackageTrustSpan);
         var result = new PackageResult
         {
             FileDigests = digests,
-            Digest = $"sha256:{PackageDigest.Sha256Hex(Encoding.UTF8.GetBytes(PackageDigest.ManifestText(digests)))}",
+            Digest = computed,
         };
         var diagnostics = new DiagnosticBag(options.Strict);
         var manifestValid = false;
         try
         {
             // As the open path (MocaReader): strict UTF-8, a leading BOM ignored, and no repeated member names.
-            var text = StrictUtf8.GetString(manifest.Span).TrimStart('﻿');
-            if (JsonValues.Parse(text, new JsonDocumentOptions { AllowDuplicateProperties = false }) is JsonObject parsed)
+            var text = StrictUtf8.GetString(manifest.Span).TrimStart('\ufeff');
+            var parsed = JsonValues.Parse(text, new JsonDocumentOptions { AllowDuplicateProperties = false });
+            if (parsed is JsonObject manifestObject)
             {
-                result.Manifest = parsed;
+                result.Manifest = manifestObject;
                 var schema = new DiagnosticBag();
-                ManifestChecks.Check(parsed, schema, options.KnownProfiles);
+                ManifestChecks.Check(manifestObject, schema, options.KnownProfiles);
                 manifestValid = !schema.Has(DiagnosticCodes.M002ManifestSchema);
+            }
+            else
+            {
+                // As the open path: valid JSON that is not an object is a schema problem (M002), not a JSON one.
+                ManifestChecks.Check(parsed, diagnostics, options.KnownProfiles);
             }
         }
         catch (Exception ex) when (ex is JsonException or DecoderFallbackException)
@@ -123,14 +145,22 @@ public static partial class PackageTrust
 
         var keys = KeysOf(result.Attestations, options.TrustRoot);
         var from = Dates.Parse(result.Manifest?["validFrom"]);
-        var until = Earliest(keys.Select(k => k.Expires)
-            .Append(Dates.Parse(result.Manifest?["validUntil"]))
+        var validUntil = Dates.Parse(result.Manifest?["validUntil"]);
+        // The state may change when any key behind a valid attestation expires (a reviewer's too), at the package's own
+        // validUntil, and when a review ignored as later than At starts to count (A007).
+        var changesAt = Earliest(keys.Select(k => k.Expires)
+            .Append(validUntil)
             .Concat(result.Attestations.Select(r => r.CountsFrom)));
+        // Signed until: only the keys that sign the package (role package) and its own validUntil; none when unsigned.
+        var signedUntil = result.Signers.Count > 0
+            ? Earliest(keys.Where(k => k.Role == "package").Select(k => k.Expires).Append(validUntil))
+            : null;
         var state = new TrustState
         {
             Digest = result.Digest,
             Id = result.Id,
             Version = result.Version,
+            Relations = result.Manifest?["relations"] is JsonArray relations ? (JsonArray)relations.DeepClone() : [],
             At = at,
             Signers = [.. result.Signers],
             RelationScopes = [.. result.RelationScopes],
@@ -141,7 +171,8 @@ public static partial class PackageTrust
             TermsAuthority = TermsRules.AuthorityOf(result.Signers),
             Diagnostics = diagnostics.Items,
             TrustedFrom = from,
-            TrustedUntil = until,
+            StateChangesAt = changesAt,
+            SignedUntil = signedUntil,
         };
 
         if (activity is not null)
@@ -152,6 +183,7 @@ public static partial class PackageTrust
             activity.SetTag("moca.signers.count", state.Signers.Count);
             activity.SetTag("moca.diagnostics.count", state.Diagnostics.Count);
             activity.SetTag("moca.trust.signed", state.Signed);
+            activity.SetTag("moca.trust.indeterminate", state.Indeterminate);
             activity.SetStatus(ActivityStatusCode.Ok);
         }
 
@@ -225,11 +257,20 @@ public sealed record TrustState
     /// <summary>The manifest's <c>version</c>; empty when the manifest is not JSON.</summary>
     public required string Version { get; init; }
 
+    /// <summary>The manifest's <c>relations</c>, as signed: empty when it has none or is not an object.</summary>
+    public JsonArray Relations { get; init; } = [];
+
     /// <summary>The time the state was worked out at.</summary>
     public required DateTimeOffset At { get; init; }
 
     /// <summary>Whether a valid package attestation signs the package (<c>signed</c>).</summary>
     public bool Signed => Signers.Count > 0;
+
+    /// <summary>
+    /// Whether a verifier could not answer for some attestation (<c>A004</c>, such as a Sigstore check that timed out).
+    /// Such a state is not a lasting one: a host keeps the state it had and tries again, and never stores this one.
+    /// </summary>
+    public bool Indeterminate => Attestations.Any(a => a.Outcome == "indeterminate");
 
     /// <summary>Signers of the package's valid package attestations, as <see cref="PackageResult.Signers"/>.</summary>
     public IReadOnlyList<string> Signers { get; init; } = [];
@@ -252,22 +293,40 @@ public sealed record TrustState
     /// <summary>Who states the package's terms (Reader contract §15.2): <c>packager</c> when signed, else <c>unverified</c>.</summary>
     public string TermsAuthority { get; init; } = global::OpenMoca.Reader.TermsAuthority.Unverified;
 
-    /// <summary>The trust findings opening the package would report: A001 to A010, R004, and M001 for a manifest that is not JSON.</summary>
+    /// <summary>The trust findings opening the package would report: A001 to A010, R004, M001 for a manifest that is not JSON, and M002 for one that is JSON but not an object.</summary>
     public IReadOnlyList<Diagnostic> Diagnostics { get; init; } = [];
 
     /// <summary>
-    /// The start of the window: the package's own <c>validFrom</c> (package spec §4.4), or null for no start. The trust
-    /// root sets no start for a key, so a state that holds at <see cref="At"/> holds from then back to this.
+    /// The package's own <c>validFrom</c> (package spec §4.4), or null when it has none, meaning no start limit. The trust
+    /// root gives keys no start date, so nothing else bounds the state from below.
     /// </summary>
     public DateTimeOffset? TrustedFrom { get; init; }
 
     /// <summary>
-    /// The end of the window, exclusive: the earliest of the package's own <c>validUntil</c>, the expiry of each key behind
-    /// a valid attestation, and the date of a review ignored as later than <see cref="At"/> (A007). Until then, only a
-    /// change to the trust root changes the state. Null when none of these is set.
+    /// The instant this state may next change, exclusive: the earliest of the package's own <c>validUntil</c>, the expiry
+    /// of each key behind a valid attestation (a reviewer's and an issuer's included), and the date of a review ignored
+    /// as later than <see cref="At"/> (A007). Until then only a change to the trust root changes the state; a host
+    /// evaluates again at this instant. Null when none of these is set. It is not a trust date: use
+    /// <see cref="SignedUntil"/> for how long the package is signed.
     /// </summary>
-    public DateTimeOffset? TrustedUntil { get; init; }
+    public DateTimeOffset? StateChangesAt { get; init; }
 
-    /// <summary>Whether <paramref name="now"/> is in the window, from inclusive and until exclusive (package spec §4.4).</summary>
-    public bool Holds(DateTimeOffset now) => (TrustedFrom is null || now >= TrustedFrom) && (TrustedUntil is null || now < TrustedUntil);
+    /// <summary>
+    /// How long the package is signed, exclusive: the earliest expiry among the keys behind its valid package attestations,
+    /// and its own <c>validUntil</c>. Reviewers' keys never end it. Null when the package is unsigned, and when it is
+    /// signed with no expiry and no <c>validUntil</c>: read it with <see cref="Signed"/>. A store filters on both.
+    /// </summary>
+    public DateTimeOffset? SignedUntil { get; init; }
+
+    /// <summary>
+    /// Whether this state still describes the package at <paramref name="time"/>: false when the package is unsigned or the
+    /// state is <see cref="Indeterminate"/>; otherwise true only from <see cref="At"/> (and <see cref="TrustedFrom"/>),
+    /// inclusive, until <see cref="StateChangesAt"/>, exclusive (package spec §4.4). It says nothing about times before
+    /// <see cref="At"/>, when a key may not yet have been in the trust root.
+    /// </summary>
+    public bool Holds(DateTimeOffset time) =>
+        Signed && !Indeterminate
+        && time >= At
+        && (TrustedFrom is null || time >= TrustedFrom)
+        && (StateChangesAt is null || time < StateChangesAt);
 }
