@@ -53,6 +53,80 @@ public sealed class DirectorySourceTests : IDisposable
         Assert.Contains(result.Diagnostics, d => d.Code == DiagnosticCodes.P001UnsupportedEntry);
     }
 
+    private const string Secret = "a file outside the package\n";
+
+    /// <summary>Whether this account can create a symbolic link (Windows needs a privilege or developer mode).</summary>
+    private bool CanSymlink()
+    {
+        var probe = Path.Combine(_dir, "probe-link");
+        try
+        {
+            File.CreateSymbolicLink(probe, Path.Combine(_dir, "moca.json"));
+            File.Delete(probe);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// A file swapped for a symbolic link after its last check and before it is opened must not be followed (the same
+    /// race as CodeQL's file-system-race). Refusing the read is correct; returning the link target's bytes is not.
+    /// </summary>
+    [Fact]
+    public void Read_WhenTheFileIsSwappedForALinkAfterItsLastCheck_DoesNotFollowIt()
+    {
+        WritePackage();
+        Assert.SkipUnless(CanSymlink(), "this account cannot create symbolic links");
+        var outside = Directory.CreateTempSubdirectory("moca-reader-outside-").FullName;
+        try
+        {
+            var secret = Path.Combine(outside, "secret.txt");
+            File.WriteAllText(secret, Secret);
+            var source = new DirectorySource(_dir);
+            Assert.Contains(source.List(), e => e.Path == "content/a.md" && e.Kind == PackageEntryKind.File);
+            var swapped = false;
+            source.BeforeOpen = full =>
+            {
+                swapped = true;
+                File.Delete(full);
+                File.CreateSymbolicLink(full, secret);
+            };
+
+            byte[]? bytes = null;
+            try
+            {
+                bytes = source.Read("content/a.md");
+            }
+            catch (IOException)
+            {
+                // Refused: correct.
+            }
+
+            Assert.True(swapped, "the test did not reach the window it is about");
+            if (bytes is not null)
+            {
+                Assert.NotEqual(Secret, System.Text.Encoding.UTF8.GetString(bytes));
+            }
+        }
+        finally
+        {
+            Directory.Delete(outside, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void Read_ARegularFile_IsStillRead()
+    {
+        WritePackage();
+        var source = new DirectorySource(_dir);
+        source.List();
+
+        Assert.Equal("---\ntype: Note\ntitle: A\n---\n\nA.\n", System.Text.Encoding.UTF8.GetString(source.Read("content/a.md")));
+    }
+
     [Fact]
     public async Task ReadPackage_WhenAnEntryIsEmpty_ReadsItWithoutOpeningIt()
     {

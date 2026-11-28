@@ -311,6 +311,9 @@ internal sealed class DirectorySource(string root, ReaderLimits? limits = null) 
 
     public IReadOnlyList<PackageEntry> List() => _entries ??= Walk();
 
+    /// <summary>For tests only: called with the file's full path after its last check, just before it is opened.</summary>
+    internal Action<string>? BeforeOpen { get; set; }
+
     public byte[] Read(string path)
     {
         var file = new FileInfo(Path.Combine([root, .. path.Split('/')]));
@@ -329,6 +332,7 @@ internal sealed class DirectorySource(string root, ReaderLimits? limits = null) 
             return [];
         }
 
+        BeforeOpen?.Invoke(file.FullName);
         var bytes = File.ReadAllBytes(file.FullName);
         _read += bytes.Length;
         if (_read > _limits.MaxBytes)
