@@ -5,8 +5,32 @@ All notable changes to OpenMoca.Reader and its bindings. The format follows [Kee
 
 ## Unreleased: 0.8.0
 
-Pre-release `0.8.0-preview.1`, from the `release-0.8.0` branch. Nothing here changes what a Reader must do (the Reader
-contract): each item is an addition to this Reader's API, and every existing call returns what it returned in 0.7.0.
+Pre-release `0.8.0-preview.1`, from the `release-0.8.0` branch. Each item is an addition to this Reader's API, and every
+existing call returns what it returned in 0.7.0, except where "Fixed after preview.1" says. The dates on `TrustState`
+are this Reader's API, not the Reader contract. Renames since preview.1: [MIGRATIONS.md](MIGRATIONS.md).
+
+### Fixed after preview.1
+
+- **A store search fails closed (Reader contract §9.4, moca-spec's Spec Change Proposal).** A record whose own,
+  composing or relating package's state was asked for and not given is withheld, with `S011_STATE_MISSING`
+  (warning), for `upTo`, composition, composite terms and relations alike. A composer's missing state used to let its
+  members through as if unlimited. Also in `ApplyTermsAsync`.
+- **The store index is checked against the states.** `StoreIndex` keeps a fingerprint per package
+  (`FingerprintOf`, `Agrees`); a search corrects the index with any loaded state that disagrees, so relation effects
+  come from the same states as `signed`. New `StoreIndex.With(state)` and `Without(digest)`. A stale index used to keep
+  relation effects of states recomputed as unsigned.
+- **The trust dates say what they are.** `TrustState.TrustedUntil` is renamed `StateChangesAt`. New `SignedUntil`
+  (the signing keys and `validUntil` only; empty when unsigned). `Holds(time)` is false when unsigned and true only in
+  `[At, StateChangesAt)`.
+- **`TrustState.Indeterminate`**: a verifier that could not answer (`A004`). `PackageState.WithTrust` refuses such a
+  state.
+- **`PackageTrust.Evaluate` takes the stored package digest** as its first argument, and throws when the file digests
+  do not reproduce it (a store's fault, not `A008`). `TrustState.Relations`; `WithTrust` takes `id`, `version` and
+  `relations` from the signed manifest.
+- `PackageTrust.Evaluate` reads the clock once; a manifest that is JSON but not an object gives `M002`, as opening
+  does. A store search reads the clock once.
+- **Metrics**: `moca.reader.search.records_withheld` and `moca.reader.search.index_stale`, through a `Meter` named
+  `OpenMoca.Reader`; the span tags `moca.states.stale` and `moca.trust.indeterminate`.
 
 ### Added
 
@@ -14,8 +38,8 @@ contract): each item is an addition to this Reader's API, and every existing cal
   attestation files, under a trust root at a time (attestations §6–§7). The same code as opening the package, so the
   same signers, relation scopes, reviews, issued copy, attestation records and diagnostics, for every package in the
   conformance corpus (tested). With the keys behind each valid attestation (`TrustKey`, with `Expires`) and the window
-  the state holds for: `TrustedFrom` (the package's `validFrom`) and `TrustedUntil` (the earliest of its `validUntil`,
-  each such key's expiry, and the date of a review ignored as future-dated). `PackageState.WithTrust` puts it into a
+  the state holds for: `TrustedFrom` (the package's `validFrom`) and `TrustedUntil` (renamed `StateChangesAt` after
+  preview.1, above). `PackageState.WithTrust` puts it into a
   stored package state.
 - **`IPackageStateSource`**, **`StoreIndex`** and **`MemoryPackageStates`** (Reader contract §9.4): a store search that
   loads package states on demand, only for its candidates' packages, their composers and, with a terms request, the
