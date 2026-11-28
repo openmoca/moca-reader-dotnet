@@ -151,10 +151,10 @@ translation inherits, edition groups and `node.locale` for a node in its own lan
 
 ### Fixed (directory source)
 
-- **A file swapped for a symbolic link between its last check and the read** is no longer followed. The directory
-  source checked the path, then read it by path. It now opens the file once and compares the open handle with the
-  path, which is never followed (`fstat` against `lstat` through the runtime's own shim on Unix; volume and file index
-  on Windows), and reads from the handle it checked. Tests in `DirectorySourceTests`.
+- **A link swapped in after listing is no longer followed,** at the file or at any folder on its path. The directory
+  source checked the path, then read it by path. It now records each file's identity when it lists the package
+  (device and inode through the runtime's own `lstat` shim on Unix; volume and file index on Windows), opens the file
+  once, and reads only when the open handle is that same file. Tests in `DirectorySourceTests`.
 
 ## [0.7.0] - 2026-11-15
 

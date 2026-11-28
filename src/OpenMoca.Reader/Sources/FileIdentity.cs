@@ -3,25 +3,43 @@ using Microsoft.Win32.SafeHandles;
 
 namespace OpenMoca.Reader.Sources;
 
+/// <summary>A regular file's identity on this machine: its device (or volume) and inode (or file index).</summary>
+internal readonly record struct FileId(long Device, long Inode);
+
 /// <summary>
-/// Whether an open handle and a path name the same regular file, with the path never followed (contract §3: symbolic
-/// links are listed, never followed). The directory source opens a file and then asks this, so a link swapped in
-/// between its last check and the open is refused rather than read.
+/// Which file a path or an open handle names, with the path never followed (contract §3: symbolic links are listed,
+/// never followed). The directory source records each file's identity when it lists the package, and a read must open
+/// that same file: a link swapped in after listing, at the last step of the path or at any folder on it, leads to
+/// another file, and is refused.
 /// </summary>
 internal static class FileIdentity
 {
+    /// <summary>The identity of the regular file at the path, not followed; null when it is not one, or cannot be told.</summary>
+    public static FileId? OfPath(string path) =>
+        OperatingSystem.IsWindows() ? Windows.OfPath(path) : UnixFileType.OfPath(path);
+
+    /// <summary>The identity of the regular file a handle has open; null when it is not one, or cannot be told.</summary>
+    public static FileId? OfHandle(SafeFileHandle handle) =>
+        OperatingSystem.IsWindows() ? Windows.OfHandle(handle) : UnixFileType.OfHandle(handle);
+
+    /// <summary>Whether identities can be told on this platform.</summary>
+    public static bool Available => OperatingSystem.IsWindows() || UnixFileType.HasIdentity;
+
     /// <summary>
-    /// True when <paramref name="path"/>, not followed, is a regular file and is the file <paramref name="handle"/> has
-    /// open. Where the platform gives no way to tell (no runtime shim), true only when the path is still not a link.
+    /// True when the handle is the regular file listed as <paramref name="listed"/> (or, with nothing listed, the
+    /// regular file at <paramref name="path"/>, not followed). Where identities cannot be told, true only when the path
+    /// is still not a link after the open.
     /// </summary>
-    public static bool IsSameRegularFile(string path, SafeFileHandle handle)
+    public static bool IsListedFile(string path, SafeFileHandle handle, FileId? listed)
     {
-        if (OperatingSystem.IsWindows())
+        if (!Available)
         {
-            return Windows.IsSameRegularFile(path, handle);
+            return new FileInfo(path).LinkTarget is null;
         }
 
-        return UnixFileType.IsSameRegularFile(path, handle) ?? new FileInfo(path).LinkTarget is null;
+        var opened = OfHandle(handle);
+        var expected = listed ?? OfPath(path);
+        return opened is not null && expected is not null && opened == expected;
     }
 
     private static class Windows
@@ -57,22 +75,21 @@ internal static class FileIdentity
         [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
         private static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
 
-        public static bool IsSameRegularFile(string path, SafeFileHandle opened)
+        public static FileId? OfHandle(SafeFileHandle handle)
+        {
+            if (!GetFileInformationByHandle(handle, out var info) || (info.FileAttributes & (AttributeReparsePoint | AttributeDirectory)) != 0)
+            {
+                return null;
+            }
+
+            return new FileId(info.VolumeSerialNumber, ((long)info.FileIndexHigh << 32) | info.FileIndexLow);
+        }
+
+        public static FileId? OfPath(string path)
         {
             // The path itself, opened for its attributes only and without following a link or junction.
             using var named = CreateFileW(path, FileReadAttributes, ShareAll, IntPtr.Zero, OpenExisting, FlagOpenReparsePoint | FlagBackupSemantics, IntPtr.Zero);
-            if (named.IsInvalid
-                || !GetFileInformationByHandle(named, out var a)
-                || !GetFileInformationByHandle(opened, out var b))
-            {
-                return false;
-            }
-
-            return (a.FileAttributes & (AttributeReparsePoint | AttributeDirectory)) == 0
-                && (b.FileAttributes & (AttributeReparsePoint | AttributeDirectory)) == 0
-                && a.VolumeSerialNumber == b.VolumeSerialNumber
-                && a.FileIndexHigh == b.FileIndexHigh
-                && a.FileIndexLow == b.FileIndexLow;
+            return named.IsInvalid ? null : OfHandle(named);
         }
     }
 }

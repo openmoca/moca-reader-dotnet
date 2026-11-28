@@ -47,59 +47,71 @@ internal static partial class UnixFileType
     [DllImport("libSystem.Native", EntryPoint = "SystemNative_FStat")]
     private static extern int FStat(SafeFileHandle fd, [Out] byte[] status);
 
-    // FileStatus's access time (seconds and nanoseconds, after Flags, Mode, Uid, Gid and Size) is left out of the
-    // comparison: another reader can change it between the two calls. Every other field, the device and inode
-    // included, must be equal.
-    private const int AccessTimeStart = 24;
-    private const int AccessTimeEnd = 40;
+    // FileStatus's device and inode (after Flags, Mode, Uid, Gid, Size, the three times and the birth time, each in
+    // seconds and nanoseconds): a file's identity on this machine.
+    private const int DeviceAt = 88;
+    private const int InodeAt = 104;
 
-    private static bool? _sameFileUnavailable;
+    private static bool? _identityUnavailable;
 
-    private static bool SameStatus(byte[] a, byte[] b) =>
-        a.AsSpan(0, AccessTimeStart).SequenceEqual(b.AsSpan(0, AccessTimeStart))
-        && a.AsSpan(AccessTimeEnd).SequenceEqual(b.AsSpan(AccessTimeEnd));
+    private static FileId? Identity(byte[] status, bool regularOnly) =>
+        regularOnly && (BitConverter.ToInt32(status, 4) & TypeMask) != Regular
+            ? null
+            : new FileId(BitConverter.ToInt64(status, DeviceAt), BitConverter.ToInt64(status, InodeAt));
 
-    private static bool? Compare(string path, SafeFileHandle handle)
+    private static bool IdentityTrusted()
     {
-        var named = new byte[512];
-        var opened = new byte[512];
-        if (LStat(path, named) != 0 || FStat(handle, opened) != 0)
+        if (_unavailable)
         {
             return false;
         }
 
-        return (BitConverter.ToInt32(named, 4) & TypeMask) == Regular && SameStatus(named, opened);
+        if (_identityUnavailable is null)
+        {
+            // Trusted only when a known file reads the same through its path and through a handle this process opened,
+            // and differs from another known file: a layout this code does not expect then turns the check off.
+            try
+            {
+                var known = typeof(object).Assembly.Location;
+                var other = typeof(UnixFileType).Assembly.Location;
+                using var probe = File.OpenHandle(known, FileMode.Open, FileAccess.Read, FileShare.Read);
+                var a = OfPathRaw(known);
+                var b = OfHandleRaw(probe);
+                var c = OfPathRaw(other);
+                _identityUnavailable = !(a is { } x && b == x && x.Inode != 0 && c is { } y && y != x);
+            }
+            catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or MarshalDirectiveException or IOException or UnauthorizedAccessException)
+            {
+                _identityUnavailable = true;
+            }
+        }
+
+        return _identityUnavailable == false;
+    }
+
+    private static FileId? OfPathRaw(string path)
+    {
+        var status = new byte[512];
+        return LStat(path, status) == 0 ? Identity(status, regularOnly: true) : null;
+    }
+
+    private static FileId? OfHandleRaw(SafeFileHandle handle)
+    {
+        var status = new byte[512];
+        return FStat(handle, status) == 0 ? Identity(status, regularOnly: true) : null;
     }
 
     /// <summary>
-    /// Whether the path, not followed, is a regular file and is the file the handle has open (<c>lstat</c> against
-    /// <c>fstat</c>); null when that cannot be told here. The comparison is trusted only after it says yes for a known
-    /// file opened by this process.
+    /// The identity of the regular file at the path, not followed (<c>lstat</c>); null when it is not a regular file,
+    /// or when identities cannot be told here.
     /// </summary>
-    public static bool? IsSameRegularFile(string path, SafeFileHandle handle)
-    {
-        if (_unavailable)
-        {
-            return null;
-        }
+    public static FileId? OfPath(string path) => IdentityTrusted() ? OfPathRaw(path) : null;
 
-        try
-        {
-            if (_sameFileUnavailable is null)
-            {
-                var known = typeof(object).Assembly.Location;
-                using var probe = File.OpenHandle(known, FileMode.Open, FileAccess.Read, FileShare.Read);
-                _sameFileUnavailable = Compare(known, probe) != true;
-            }
+    /// <summary>The identity of the regular file a handle has open (<c>fstat</c>); null as for <see cref="OfPath"/>.</summary>
+    public static FileId? OfHandle(SafeFileHandle handle) => IdentityTrusted() ? OfHandleRaw(handle) : null;
 
-            return _sameFileUnavailable == true ? null : Compare(path, handle);
-        }
-        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or MarshalDirectiveException or IOException or UnauthorizedAccessException)
-        {
-            _sameFileUnavailable = true;
-            return null;
-        }
-    }
+    /// <summary>Whether this platform's identities can be told here.</summary>
+    public static bool HasIdentity => IdentityTrusted();
 
     /// <summary>True when the path is known to be a pipe, device or socket; false when it is not, or cannot be told.</summary>
     public static bool IsSpecial(string path)

@@ -305,6 +305,9 @@ internal sealed class DirectorySource(string root, ReaderLimits? limits = null) 
     private IReadOnlyList<PackageEntry>? _entries;
     private long _read;
 
+    // Each listed file's identity: a read must open that same file.
+    private readonly Dictionary<string, FileId> _identities = new(StringComparer.Ordinal);
+
     public string Kind => "directory";
 
     public string? Location => root;
@@ -333,7 +336,7 @@ internal sealed class DirectorySource(string root, ReaderLimits? limits = null) 
         }
 
         BeforeOpen?.Invoke(file.FullName);
-        var bytes = ReadRegularFile(file.FullName, path);
+        var bytes = ReadRegularFile(file.FullName, path, _identities.TryGetValue(path, out var listed) ? listed : null);
         _read += bytes.Length;
         if (_read > _limits.MaxBytes)
         {
@@ -344,15 +347,16 @@ internal sealed class DirectorySource(string root, ReaderLimits? limits = null) 
     }
 
     /// <summary>
-    /// Reads one listed file without following a link swapped in after its last check. .NET has no way to open without
-    /// following a link, so the file is opened once and the open handle is compared with the path, which is never
-    /// followed: on Unix with <c>fstat</c> against <c>lstat</c>, on Windows by volume and file index. When they are not
-    /// the same regular file, the read is refused. The bytes come from the handle that was checked.
+    /// Reads one listed file without following a link swapped in after listing. .NET has no way to open without
+    /// following a link, so the file is opened once and the open handle must be the file that was listed, by device and
+    /// inode (on Unix, <c>fstat</c> against the listing's <c>lstat</c>; on Windows, volume and file index). A link
+    /// swapped in at the last step of the path, or at any folder on it, leads to another file, and is refused. The bytes
+    /// come from the handle that was checked.
     /// </summary>
-    private static byte[] ReadRegularFile(string fullPath, string path)
+    private static byte[] ReadRegularFile(string fullPath, string path, FileId? listed)
     {
         using var handle = File.OpenHandle(fullPath, FileMode.Open, FileAccess.Read, FileShare.Read);
-        if (!FileIdentity.IsSameRegularFile(fullPath, handle))
+        if (!FileIdentity.IsListedFile(fullPath, handle, listed))
         {
             throw new IOException($"{path} is no longer a regular file");
         }
@@ -382,7 +386,7 @@ internal sealed class DirectorySource(string root, ReaderLimits? limits = null) 
     private List<PackageEntry> Walk()
     {
         var entries = new List<PackageEntry>();
-        Visit(root, "", entries);
+        Visit(root, "", entries, _identities);
 
         // Contract §3: the entry and byte limits apply to every source, directories included.
         if (entries.Count > _limits.MaxEntries)
@@ -398,7 +402,7 @@ internal sealed class DirectorySource(string root, ReaderLimits? limits = null) 
         return entries;
     }
 
-    private static void Visit(string absoluteDir, string relativeDir, List<PackageEntry> entries)
+    private static void Visit(string absoluteDir, string relativeDir, List<PackageEntry> entries, Dictionary<string, FileId> identities)
     {
         string[] names;
         try
@@ -442,11 +446,15 @@ internal sealed class DirectorySource(string root, ReaderLimits? limits = null) 
             }
             else if (info is DirectoryInfo)
             {
-                Visit(absolute, relative, entries);
+                Visit(absolute, relative, entries, identities);
             }
             else if (info is FileInfo file && (file.Attributes & (FileAttributes.Device | FileAttributes.ReparsePoint)) == 0 && !UnixFileType.IsSpecial(absolute))
             {
                 entries.Add(new PackageEntry(relative, PackageEntryKind.File, file.Length));
+                if (FileIdentity.OfPath(absolute) is { } id)
+                {
+                    identities[relative] = id;
+                }
             }
             else
             {

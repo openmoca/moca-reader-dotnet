@@ -118,26 +118,68 @@ public sealed class DirectorySourceTests : IDisposable
     }
 
     /// <summary>
-    /// The handle is compared with the path by identity, not only by "is it a link": a path replaced by another regular
-    /// file after the open (a link swapped in and then out again) is not the open file.
+    /// Identities are by device and inode, not "is it a link": a path replaced by another regular file after the open
+    /// is not the open file.
     /// </summary>
     [Fact]
-    public void IsSameRegularFile_ComparesTheOpenFileWithThePath()
+    public void IsListedFile_ComparesTheOpenFileWithThePath()
     {
         WritePackage();
+        Assert.True(FileIdentity.Available);
         var path = Path.Combine(_dir, "content", "a.md");
         using (var handle = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete))
         {
-            Assert.True(FileIdentity.IsSameRegularFile(path, handle));
-            Assert.False(FileIdentity.IsSameRegularFile(Path.Combine(_dir, "moca.json"), handle));
-            Assert.False(FileIdentity.IsSameRegularFile(Path.Combine(_dir, "content"), handle));
+            Assert.True(FileIdentity.IsListedFile(path, handle, null));
+            Assert.True(FileIdentity.IsListedFile(path, handle, FileIdentity.OfPath(path)));
+            Assert.False(FileIdentity.IsListedFile(Path.Combine(_dir, "moca.json"), handle, null));
+            Assert.False(FileIdentity.IsListedFile(path, handle, FileIdentity.OfPath(Path.Combine(_dir, "moca.json"))));
+            Assert.Null(FileIdentity.OfPath(Path.Combine(_dir, "content")));
             if (!OperatingSystem.IsWindows())
             {
                 // Windows does not let a file with an open handle be replaced.
                 File.Move(path, Path.Combine(_dir, "moved.md"));
                 File.WriteAllText(path, "---\ntype: Note\n---\n");
-                Assert.False(FileIdentity.IsSameRegularFile(path, handle));
+                Assert.False(FileIdentity.IsListedFile(path, handle, null));
             }
+        }
+    }
+
+    /// <summary>
+    /// A folder on the file's path swapped for a link to a folder outside the package after listing: the link is at a
+    /// folder, not at the file, so only the listed identity tells the outside file apart.
+    /// </summary>
+    [Fact]
+    public void Read_WhenAFolderIsSwappedForALinkAfterListing_DoesNotFollowIt()
+    {
+        WritePackage();
+        Assert.SkipUnless(CanSymlink(), "this account cannot create symbolic links");
+        var outside = Directory.CreateTempSubdirectory("moca-reader-outside-").FullName;
+        try
+        {
+            File.WriteAllText(Path.Combine(outside, "a.md"), Secret);
+            var source = new DirectorySource(_dir);
+            Assert.Contains(source.List(), e => e.Path == "content/a.md" && e.Kind == PackageEntryKind.File);
+            Directory.Delete(Path.Combine(_dir, "content"), recursive: true);
+            Directory.CreateSymbolicLink(Path.Combine(_dir, "content"), outside);
+
+            byte[]? bytes = null;
+            try
+            {
+                bytes = source.Read("content/a.md");
+            }
+            catch (IOException)
+            {
+                // Refused: correct.
+            }
+
+            if (bytes is not null)
+            {
+                Assert.NotEqual(Secret, System.Text.Encoding.UTF8.GetString(bytes));
+            }
+        }
+        finally
+        {
+            Directory.Delete(outside, recursive: true);
         }
     }
 
