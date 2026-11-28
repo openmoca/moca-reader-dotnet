@@ -34,6 +34,8 @@ For moca-spec 0.8.0: content in more than one language.
   choice (`S013_EDITION_SLOTS_DISAGREE`); a slot that hid records while nothing of its choice was returned is
   reported (`S012_EDITION_SLOT_EMPTY`). `Editions` and `ChooseEdition` answer from the declaring composite in force,
   then the highest version (`Editions.CompareSemver`). Unit tests in `LocaleLookupTests`.
+- **`StoreIndex.HasSlots`**: whether any package a store holds has edition groups, so a store search with a locale
+  asks the backend for more than the limit only when a slot may fold. Unit test in `LocaleLookupTests`.
 - **The terms gate's place** (contract §9.2 step 5.7): the spec now says what this Reader already did. Comments only.
 
 ### Added

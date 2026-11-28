@@ -180,4 +180,25 @@ public sealed class LocaleLookupTests
         Assert.False(Search.Availability.PackageInForce("2026-12-01T00:00:00Z", null, now));
         Assert.True(Search.Availability.PackageInForce("2026-12-01T00:00:00Z", "2026-01-01T00:00:00Z", now));
     }
+    [Fact]
+    public void StoreIndex_HasSlots_OnlyWhenAComposerHasEditionGroups()
+    {
+        // Package spec §7.4: a store search with a locale asks for more than the limit only when a slot may fold.
+        static PackageState State(string digest, IReadOnlyList<Structure.EditionSlot>? slots) => new()
+        {
+            Digest = digest,
+            Id = $"https://example.com/{digest}",
+            Version = "1.0.0",
+            Composition = new Structure.CompositionState
+            {
+                Members = [new Structure.CompositionMember { Digest = "sha256:m", Id = "https://example.com/m", Direct = true, Bound = false, Nodes = [], Parents = [] }],
+                Up = new Dictionary<string, IReadOnlyList<string>>(),
+                Slots = slots,
+            },
+        };
+
+        Assert.False(Search.StoreIndex.Build([State("a", null)], false).HasSlots);
+        var slot = new Structure.EditionSlot { Iri = "https://example.com/b#s", Editions = ["https://example.com/m"] };
+        Assert.True(Search.StoreIndex.Build([State("a", null), State("b", [slot])], false).HasSlots);
+    }
 }

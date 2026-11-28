@@ -82,6 +82,7 @@ public sealed class StoreIndex
             var self = $"{entry.Id}@{entry.Version}";
             relations.AddRange(entry.Relations.Select(r => (self, r.Type, r.TargetId, r.TargetVersion)));
             HasBindings |= entry.Binds;
+            HasSlots |= entry.Slots;
             foreach (var member in entry.Members)
             {
                 if (!_composersByMember.TryGetValue(member, out var list))
@@ -107,6 +108,12 @@ public sealed class StoreIndex
 
     /// <summary>Whether any indexed package binds a member to a concept (Reader contract §9.5).</summary>
     public bool HasBindings { get; }
+
+    /// <summary>
+    /// Whether any indexed package has edition groups (package spec §7.4), so a store search with a locale asks for more
+    /// than the limit only when a slot may fold.
+    /// </summary>
+    public bool HasSlots { get; }
 
     /// <summary>How many packages are indexed.</summary>
     public int Count => _entries.Count;
@@ -297,7 +304,7 @@ public sealed class StoreIndex
 
     /// <summary>What the index takes from one package's state, and its fingerprint.</summary>
     private sealed record Entry(string Digest, string Id, string Version, List<(string Type, string? TargetId, string? TargetVersion)> Relations,
-        List<string> Members, bool Binds, List<string> Places, string Fingerprint)
+        List<string> Members, bool Binds, bool Slots, List<string> Places, string Fingerprint)
     {
         public static Entry Of(PackageState state, bool allowUnsignedRelations)
         {
@@ -316,21 +323,23 @@ public sealed class StoreIndex
 
             var members = new List<string>();
             var binds = false;
+            var slots = false;
             if (state.Composition is { } composition)
             {
                 var composer = new Composer(state.Digest, composition);
                 binds = composer.HasBindings;
+                slots = composer.HasSlots;
                 members.AddRange(composer.MemberDigests);
             }
 
             var places = (state.ReadingOrder?.Positions.Keys ?? []).Order(StringComparer.Ordinal).ToList();
-            return new Entry(state.Digest, state.Id, state.Version, relations, members, binds, places,
-                FingerprintOf(state.Id, state.Version, relations, members, binds, places));
+            return new Entry(state.Digest, state.Id, state.Version, relations, members, binds, slots, places,
+                FingerprintOf(state.Id, state.Version, relations, members, binds, slots, places));
         }
 
         // A length-prefixed text of every field, so no two different entries share it, hashed.
         private static string FingerprintOf(string id, string version, List<(string Type, string? TargetId, string? TargetVersion)> relations,
-            List<string> members, bool binds, List<string> places)
+            List<string> members, bool binds, bool slots, List<string> places)
         {
             var text = new System.Text.StringBuilder();
             void Add(string? value) => text.Append(value is null ? "-1:" : $"{value.Length}:{value}");
@@ -347,6 +356,7 @@ public sealed class StoreIndex
             text.Append(members.Count).Append('|');
             members.ForEach(Add);
             text.Append(binds ? 'b' : 'n');
+            text.Append(slots ? 's' : 'n');
             text.Append(places.Count).Append('|');
             places.ForEach(Add);
             return PackageDigest.Sha256Hex(System.Text.Encoding.UTF8.GetBytes(text.ToString()));

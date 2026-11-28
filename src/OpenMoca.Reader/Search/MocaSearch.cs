@@ -452,8 +452,8 @@ public sealed class MocaSearch
         // few pass (contract §9.2).
         var pushdown = _backend.Features.HasFlag(BackendFeatures.FilterPushdown);
         // A store search loads its composers' states with its hits, after this plan, so it cannot yet tell whether any
-        // folds editions: with a locale it asks for more, as when one does.
-        var folds = request.Locale is not null && request.Editions != EditionsMode.All && (_library is null || composition.HasSlots);
+        // folds editions; its index knows whether any package it holds has slots (package spec §7.4).
+        var folds = request.Locale is not null && request.Editions != EditionsMode.All && (_library is null ? _source!.Index.HasSlots : composition.HasSlots);
         var moded = request.Locale is not null && request.LocaleMode != LocaleMode.Choose;
         var first = pushdown && !localeHeld && !folds && !moded && _hooks.Egress is null && request.UpTo is null && !(composed && concepts is not null)
             ? request.Limit
