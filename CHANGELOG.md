@@ -26,6 +26,14 @@ For moca-spec 0.8.0: content in more than one language.
   `PackageState.Representations` lists each node's files (`StoredFile`: tag, default, status, window, audience), and
   the gate chooses among those that pass steps 5.1 to 5.3. A state without it (from 0.7) is matched as before. Unit
   tests in `LocaleLookupTests`.
+- **Edition groups, as reviewed** (package spec §7.4): a slot outside its composite's own namespace is not read
+  (`O006`), and its statements bind nothing. A slot chooses, per search round, only among editions the search can
+  return (loaded, with a file that passes steps 5.1 to 5.3 and the terms gate: `Availability.FileSummary`; package
+  states carry `Files`, `ValidFrom` and `ValidUntil`, and a store search loads the editions' states). A composite that
+  is superseded or out of force neither folds nor limits by `upTo`. A slot does not hide when another hides its
+  choice (`S013_EDITION_SLOTS_DISAGREE`); a slot that hid records while nothing of its choice was returned is
+  reported (`S012_EDITION_SLOT_EMPTY`). `Editions` and `ChooseEdition` answer from the declaring composite in force,
+  then the highest version (`Editions.CompareSemver`). Unit tests in `LocaleLookupTests`.
 - **The terms gate's place** (contract §9.2 step 5.7): the spec now says what this Reader already did. Comments only.
 
 ### Added

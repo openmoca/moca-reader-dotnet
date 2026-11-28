@@ -177,6 +177,12 @@ public static class DiagnosticCodes
     /// </summary>
     public const string S011StateMissing = "S011_STATE_MISSING";
 
+    /// <summary>An edition group left out records for its chosen edition, and the search returned nothing from it (package spec §7.4).</summary>
+    public const string S012EditionSlotEmpty = "S012_EDITION_SLOT_EMPTY";
+
+    /// <summary>Two edition groups that may leave out records chose different editions, so one left nothing out (package spec §7.4).</summary>
+    public const string S013EditionSlotsDisagree = "S013_EDITION_SLOTS_DISAGREE";
+
     // Creators' terms (contract §15)
     /// <summary>A field of terms is malformed. The package stays valid; the field counts as its strictest value when terms are applied.</summary>
     public const string U001TermsInvalid = "U001_TERMS_INVALID";
@@ -259,6 +265,8 @@ public static class DiagnosticCodes
         [S009SidecarItemsReplaced] = DiagnosticSeverity.Info,
         [S010SearchTruncated] = DiagnosticSeverity.Warning,
         [S011StateMissing] = DiagnosticSeverity.Warning,
+        [S012EditionSlotEmpty] = DiagnosticSeverity.Info,
+        [S013EditionSlotsDisagree] = DiagnosticSeverity.Warning,
         [U001TermsInvalid] = DiagnosticSeverity.Warning,
         [U002TermsLoosened] = DiagnosticSeverity.Warning,
         [U003TermsUnknownValue] = DiagnosticSeverity.Warning,

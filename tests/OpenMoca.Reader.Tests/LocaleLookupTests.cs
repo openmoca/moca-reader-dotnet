@@ -148,4 +148,36 @@ public sealed class LocaleLookupTests
         Assert.False(new StoredFile { Tag = "fr", Status = "stable", Audience = "staff" }.Kept(now, false, false, ["public"], false));
         Assert.True(new StoredFile { Tag = "fr", Status = "stable", Audience = "public" }.Kept(now, false, false, ["public"], false));
     }
+    [Fact]
+    public void OwnsSlot_OnlyInsideTheCompositesNamespace()
+    {
+        // Package spec §7.4, "A slot".
+        Assert.True(Structure.Editions.OwnsSlot("https://example.com/course", "https://example.com/course#bread"));
+        Assert.True(Structure.Editions.OwnsSlot("https://example.com/course", "https://example.com/course/bread"));
+        Assert.False(Structure.Editions.OwnsSlot("https://example.com/course", "https://example.com/course-b#bread"));
+        Assert.False(Structure.Editions.OwnsSlot(null, "https://example.com/course#bread"));
+    }
+
+    [Theory]
+    [InlineData("2.0.0", "1.9.9", 1)]
+    [InlineData("1.10.0", "1.9.0", 1)]
+    [InlineData("1.0.0-rc.1", "1.0.0", -1)]
+    [InlineData("1.0.0-alpha.2", "1.0.0-alpha.10", -1)]
+    [InlineData("1.0.0-alpha", "1.0.0-alpha.1", -1)]
+    [InlineData("1.0.0-1", "1.0.0-alpha", -1)]
+    [InlineData("1.0.0+build.2", "1.0.0+build.1", 0)]
+    public void CompareSemver_FollowsSemVerPrecedence(string a, string b, int expected)
+    {
+        // Package spec §7.4, "Display", with the reference Reader's vectors.
+        Assert.Equal(expected, Structure.Editions.CompareSemver(a, b));
+    }
+
+    [Fact]
+    public void PackageInForce_IgnoresAWindowThatEndsBeforeItStarts()
+    {
+        var now = DateTimeOffset.Parse("2026-11-28T00:00:00Z", System.Globalization.CultureInfo.InvariantCulture);
+        Assert.False(Search.Availability.PackageInForce(null, "2026-01-01T00:00:00Z", now));
+        Assert.False(Search.Availability.PackageInForce("2026-12-01T00:00:00Z", null, now));
+        Assert.True(Search.Availability.PackageInForce("2026-12-01T00:00:00Z", "2026-01-01T00:00:00Z", now));
+    }
 }

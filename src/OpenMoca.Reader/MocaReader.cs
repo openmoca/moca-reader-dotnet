@@ -222,7 +222,7 @@ public static partial class MocaReader
         // Reader interface §4: how far the nodes come in each language.
         result.LocaleCoverage = ContentReader.LocaleCoverage(manifest, result.Nodes);
         var memberIds = (manifest["members"] as JsonArray ?? []).OfType<JsonObject>().Select(m => JsonValues.StringOf(m["id"])).OfType<string>().ToList();
-        result.Structure = PackageStructure.Read(bytes, result.Nodes, diagnostics, options.Limits, result.Digest, memberIds);
+        result.Structure = PackageStructure.Read(bytes, result.Nodes, diagnostics, options.Limits, result.Digest, memberIds, JsonValues.StringOf(manifest["id"]));
         // Package spec §4.10: readingOrder resolves against the package's own structure.ttl only.
         if (JsonValues.StringOf(manifest["readingOrder"]) is { } readingOrder && !diagnostics.Items.Any(d => d.Code == DiagnosticCodes.M002ManifestSchema))
         {

@@ -256,6 +256,23 @@ public sealed class Composer
     /// <summary>Whether the composing package has edition groups (package spec §7.4).</summary>
     public bool HasSlots => _slots.Count > 0;
 
+    /// <summary>Its slots, each with the editions that resolved, matched their pin and are valid, by id (package spec §7.4).</summary>
+    public IReadOnlyList<(EditionSlot Slot, Dictionary<string, CompositionMember> Available)> Slots => _slots;
+
+    private readonly Dictionary<string, IReadOnlyList<string>> _membersUnder = new(StringComparer.Ordinal);
+
+    /// <summary>The members under an edition in this composition, the edition itself included.</summary>
+    public IReadOnlyList<string> MembersUnder(string digest)
+    {
+        if (!_membersUnder.TryGetValue(digest, out var list))
+        {
+            list = [.. _members.Keys.Where(d => Under(d).Contains(digest))];
+            _membersUnder[digest] = list;
+        }
+
+        return list;
+    }
+
     /// <summary>
     /// Package spec §7.4 and Reader contract §9.2 step 5.4: whether this composer's edition groups keep a record for a
     /// locale. A record from one or more of a slot's editions, or their members at any depth, passes only when the
@@ -294,7 +311,7 @@ public sealed class Composer
     }
 
     /// <summary>The digests of the members a member is under, itself included, at any depth in this composition.</summary>
-    private HashSet<string> Under(string digest)
+    public HashSet<string> Under(string digest)
     {
         var output = new HashSet<string>(StringComparer.Ordinal);
         var stack = new Stack<string>([digest]);
@@ -386,6 +403,10 @@ public sealed class Composer
 public sealed class CompositionIndex
 {
     private readonly Dictionary<string, List<Composer>> _byMember = new(StringComparer.Ordinal);
+    private readonly List<Composer> _composers = [];
+
+    /// <summary>Every composing package indexed, in the order given.</summary>
+    public IReadOnlyList<Composer> Composers => _composers;
 
     /// <summary>Indexes composing packages: results through <see cref="Composition.Of"/>, or package states.</summary>
     public CompositionIndex(IEnumerable<(string Digest, CompositionState? Composition)> composers)
@@ -399,6 +420,7 @@ public sealed class CompositionIndex
             }
 
             var composer = new Composer(digest, composition);
+            _composers.Add(composer);
             HasBindings |= composer.HasBindings;
             HasSlots |= composer.HasSlots;
             foreach (var d in composer.MemberDigests)

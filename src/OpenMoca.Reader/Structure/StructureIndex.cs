@@ -243,8 +243,9 @@ public sealed class StructureIndex
 
     /// <summary>
     /// The editions of the slot <paramref name="iri"/> that can be chosen (package spec §7.4: resolved, pin-matched and
-    /// valid), ordered by id (Reader contract §10). Empty when it is no slot of a loaded package. When several loaded
-    /// composite packages declare the same slot, the first loaded one answers.
+    /// valid), ordered by id (Reader contract §10). Empty when it is no slot of a loaded package. Only a composite whose
+    /// id the IRI starts with declares it; of several loaded versions, package spec §7.4 ("Display") names the one that
+    /// answers.
     /// </summary>
     public IReadOnlyList<EditionItem> Editions(string iri)
     {
@@ -267,21 +268,44 @@ public sealed class StructureIndex
     /// </summary>
     /// <param name="iri">The slot.</param>
     /// <param name="locale">A language tag or a priority list of them; null or empty for none.</param>
-    public string? ChooseEdition(string iri, LocaleRequest? locale) =>
-        SlotOf(iri) is { } found
-            ? OpenMoca.Reader.Structure.Editions.Choose(found.Slot, found.Available.ToDictionary(kv => kv.Key, kv => JsonValues.StringOf(kv.Value.Manifest?["language"]) is { Length: > 0 } l ? l : null, StringComparer.Ordinal), locale)
-            : null;
+    public string? ChooseEdition(string iri, LocaleRequest? locale)
+    {
+        if (SlotOf(iri) is not { } found)
+        {
+            return null;
+        }
 
-    /// <summary>Package spec §7.4: the first loaded composite that declares <paramref name="iri"/> as a slot, with the editions that can be chosen.</summary>
+        // Package spec §7.4, "Choosing": as a search with no audience set, only editions with a record that passes the
+        // default retrieval policy.
+        var now = _library.Clock();
+        var index = _library.Relations();
+        var loaded = _library.Packages.Select(p => p.Result.Digest).OfType<string>().ToHashSet(StringComparer.Ordinal);
+        bool Returns(PackageResult r) => r.Digest is { } d && loaded.Contains(d)
+            && Search.Availability.SummaryPasses(Search.Availability.FileSummary(r), now, (index.Superseded.GetValueOrDefault($"{r.Id}@{r.Version}")?.Count ?? 0) > 0, false, null, false, null);
+        var languages = found.Available.Where(kv => Returns(kv.Value))
+            .ToDictionary(kv => kv.Key, kv => JsonValues.StringOf(kv.Value.Manifest?["language"]) is { Length: > 0 } l ? l : null, StringComparer.Ordinal);
+        return OpenMoca.Reader.Structure.Editions.Choose(found.Slot, languages, locale);
+    }
+
+    /// <summary>
+    /// Package spec §7.4, "Display": the composite that answers for the slot <paramref name="iri"/>, with the editions
+    /// that can be chosen: of the loaded composites that declare it, the one in force and not superseded, then the highest
+    /// version, then the lowest digest.
+    /// </summary>
     private (EditionSlot Slot, Dictionary<string, PackageResult> Available)? SlotOf(string iri)
     {
-        foreach (var (result, _, _) in _packages)
+        var now = _library.Clock();
+        var index = _library.Relations();
+        bool Live(PackageResult r) => Search.Availability.PackageInForce(JsonValues.StringOf(r.Manifest?["validFrom"]), JsonValues.StringOf(r.Manifest?["validUntil"]), now)
+            && (index.Superseded.GetValueOrDefault($"{r.Id}@{r.Version}")?.Count ?? 0) == 0;
+        var declaring = _packages.Select(p => p.Result).Where(r => r.Structure?.Slots.Any(s => s.Iri == iri) == true)
+            .OrderByDescending(Live)
+            .ThenByDescending(r => r.Version, Comparer<string>.Create(OpenMoca.Reader.Structure.Editions.CompareSemver))
+            .ThenBy(r => r.Digest, StringComparer.Ordinal)
+            .ToList();
+        foreach (var result in declaring.Take(1))
         {
-            if (result.Structure?.Slots.FirstOrDefault(s => s.Iri == iri) is not { } slot)
-            {
-                continue;
-            }
-
+            var slot = result.Structure!.Slots.First(s => s.Iri == iri);
             var available = new Dictionary<string, PackageResult>(StringComparer.Ordinal);
             foreach (var m in result.Members)
             {

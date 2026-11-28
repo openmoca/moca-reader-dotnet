@@ -43,6 +43,24 @@ public sealed partial record PackageState
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public IReadOnlyDictionary<string, IReadOnlyList<StoredFile>>? Representations { get; init; }
 
+    /// <summary>The package's own <c>validFrom</c> (package spec §4.4), so a store search knows whether a composite folds (§7.4).</summary>
+    [JsonPropertyName("validFrom")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ValidFrom { get; init; }
+
+    /// <summary>The package's own <c>validUntil</c> (package spec §4.4).</summary>
+    [JsonPropertyName("validUntil")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ValidUntil { get; init; }
+
+    /// <summary>
+    /// Package spec §7.4: what its files can return (<see cref="Search.Availability.FileSummary"/>), so a store search
+    /// chooses only among editions it can return. Null in a state from before 0.8.0.
+    /// </summary>
+    [JsonPropertyName("files")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<StoredFile>? Files { get; init; }
+
     /// <summary>The manifest's relations.</summary>
     [JsonPropertyName("relations")] public JsonArray Relations { get; init; } = [];
 
@@ -104,6 +122,9 @@ public sealed partial record PackageState
             Version = result.Version,
             Language = language,
             NodeLanguages = nodeLanguages.Count > 0 ? nodeLanguages : null,
+            ValidFrom = JsonValues.StringOf(result.Manifest?["validFrom"]),
+            ValidUntil = JsonValues.StringOf(result.Manifest?["validUntil"]),
+            Files = Search.Availability.FileSummary(result),
             Representations = RepresentationsOf(result),
             Relations = result.Manifest?["relations"] is JsonArray relations ? (JsonArray)relations.DeepClone() : [],
             RelationScopes = [.. result.RelationScopes],
@@ -290,6 +311,11 @@ public sealed record StoredFile
     [JsonPropertyName("audienceInvalid")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public bool? AudienceInvalid { get; init; }
+
+    /// <summary>In a file summary, the node's path, when the package's terms have node-level entries.</summary>
+    [JsonPropertyName("path")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Path { get; init; }
 
     /// <summary>
     /// Contract §9.2 steps 5.2 and 5.3: whether the default retrieval policy (unless the host opted in) and the audience

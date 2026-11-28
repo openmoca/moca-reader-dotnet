@@ -56,12 +56,22 @@ public static class Editions
     /// statement that is ignored: a <c>schema:workExample</c> value that is not the id of one of its own members; a
     /// <c>moca:defaultEdition</c> on a concept with no editions, or naming none of them; two defaults on one slot.
     /// </summary>
-    internal static IReadOnlyList<EditionSlot> ReadSlots(StructureGraph graph, IReadOnlyCollection<string> memberIds, DiagnosticBag diagnostics, string file)
+    internal static IReadOnlyList<EditionSlot> ReadSlots(StructureGraph graph, IReadOnlyCollection<string> memberIds, DiagnosticBag diagnostics, string file, string? ownId = null)
     {
         var members = memberIds.ToHashSet(StringComparer.Ordinal);
         var slots = new SortedDictionary<string, (List<string> Editions, string? Default)>(StringComparer.Ordinal);
+        var foreign = new HashSet<string>(StringComparer.Ordinal);
         foreach (var s in graph.Subjects("workExample").Order(StringComparer.Ordinal))
         {
+            // Package spec §7.4, "A slot": a slot belongs to the composite whose namespace holds its IRI.
+            if (!OwnsSlot(ownId, s))
+            {
+                foreign.Add(s);
+                diagnostics.Add(DiagnosticCodes.O006EditionGroupInvalid,
+                    $"{s} is not in this package's own namespace ({ownId}# or {ownId}/), so it is not read as a slot", file);
+                continue;
+            }
+
             var editions = new List<string>();
             foreach (var e in graph.Out("workExample", s))
             {
@@ -84,6 +94,11 @@ public static class Editions
 
         foreach (var s in graph.Subjects("defaultEdition").Order(StringComparer.Ordinal))
         {
+            if (foreign.Contains(s))
+            {
+                continue;
+            }
+
             var named = graph.Out("defaultEdition", s).Select(e => e.Iri).ToList();
             if (named.Count > 1)
             {
@@ -102,6 +117,67 @@ public static class Editions
         }
 
         return [.. slots.Select(kv => new EditionSlot { Iri = kv.Key, Editions = kv.Value.Editions, Default = kv.Value.Default })];
+    }
+
+    /// <summary>
+    /// Package spec §7.4, "A slot": whether a slot IRI is in a composite's own namespace, its <c>id</c> followed by
+    /// <c>#</c> or <c>/</c>.
+    /// </summary>
+    public static bool OwnsSlot(string? id, string iri) =>
+        !string.IsNullOrEmpty(id) && iri is not null && (iri.StartsWith(id + "#", StringComparison.Ordinal) || iri.StartsWith(id + "/", StringComparison.Ordinal));
+
+    /// <summary>SemVer 2.0.0 precedence (§11) of two versions as package spec §4.3 writes them; build metadata is ignored.</summary>
+    public static int CompareSemver(string a, string b)
+    {
+        ArgumentNullException.ThrowIfNull(a);
+        ArgumentNullException.ThrowIfNull(b);
+        static (string[] Core, string[]? Pre) Split(string v)
+        {
+            var noBuild = v.Split('+')[0];
+            var dash = noBuild.IndexOf('-', StringComparison.Ordinal);
+            var core = (dash < 0 ? noBuild : noBuild[..dash]).Split('.');
+            return (core, dash < 0 ? null : noBuild[(dash + 1)..].Split('.'));
+        }
+
+        static int Num(string x, string y) => x.Length != y.Length ? x.Length - y.Length : string.CompareOrdinal(x, y);
+        var (xc, xp) = Split(a);
+        var (yc, yp) = Split(b);
+        for (var i = 0; i < 3; i++)
+        {
+            var c = Num(i < xc.Length ? xc[i] : "0", i < yc.Length ? yc[i] : "0");
+            if (c != 0)
+            {
+                return Math.Sign(c);
+            }
+        }
+
+        if (xp is null || yp is null)
+        {
+            return xp is not null ? -1 : yp is not null ? 1 : 0;
+        }
+
+        for (var i = 0; i < Math.Max(xp.Length, yp.Length); i++)
+        {
+            if (i >= xp.Length)
+            {
+                return -1;
+            }
+
+            if (i >= yp.Length)
+            {
+                return 1;
+            }
+
+            var xn = xp[i].Length > 0 && xp[i].All(char.IsAsciiDigit);
+            var yn = yp[i].Length > 0 && yp[i].All(char.IsAsciiDigit);
+            var c = xn && yn ? Num(xp[i], yp[i]) : xn ? -1 : yn ? 1 : string.CompareOrdinal(xp[i], yp[i]);
+            if (c != 0)
+            {
+                return Math.Sign(c);
+            }
+        }
+
+        return 0;
     }
 
     /// <summary>
