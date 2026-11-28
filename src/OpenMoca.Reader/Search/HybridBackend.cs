@@ -71,7 +71,8 @@ public sealed class HybridBackend : ISearchBackend
 
     private async Task<List<SearchHit>> FuseAsync(string query, SearchFilters filters, CancellationToken cancellationToken)
     {
-        var all = new SearchFilters(filters.Digests, []);
+        // Unfiltered for ranking, but with every representation when the search asked for it (contract §9.5).
+        var all = new SearchFilters(filters.Digests, []) { EveryRepresentation = filters.EveryRepresentation };
         var lexical = _lexical.SearchAsync(query, int.MaxValue, all, cancellationToken).AsTask();
         var dense = _dense.SearchAsync(query, int.MaxValue, all, cancellationToken).AsTask();
         await Task.WhenAll(lexical, dense).ConfigureAwait(false);

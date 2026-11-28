@@ -4,6 +4,7 @@ using System.Globalization;
 using System.Text;
 using System.Text.Json.Nodes;
 using OpenMoca.Reader.Citations;
+using OpenMoca.Reader.Content;
 using OpenMoca.Reader.Diagnostics;
 using OpenMoca.Reader.Structure;
 
@@ -12,8 +13,8 @@ namespace OpenMoca.Reader.Search;
 /// <summary>
 /// The Reader's search (Reader contract §9): ingress hook, backend, resolve hits into citation records,
 /// egress hook, then the gate. Backends and hooks only propose candidates; the gate (digest allowlist,
-/// default retrieval policy, audience, locale, concepts and scope) always runs last, so nothing either
-/// of them does can return content the policy excludes.
+/// default retrieval policy, audience, locale and edition groups, concepts and scope, upTo, then terms) always runs
+/// last, so nothing either of them does can return content the policy excludes.
 /// </summary>
 public sealed class MocaSearch
 {
@@ -148,7 +149,12 @@ public sealed class MocaSearch
         var view = _source is not null ? new StoreView(_source) : null;
         // The caller's concepts and scope bind the gate. Ingress may narrow what the backend searches,
         // but can never widen what the caller asked for.
-        var caller = options with { Concepts = options.Concepts is { Count: > 0 } c ? [.. c] : null };
+        // Package spec §5.4: a locale is a priority list; an empty one is no locale.
+        var caller = options with
+        {
+            Concepts = options.Concepts is { Count: > 0 } c ? [.. c] : null,
+            Locale = options.Locale is { IsEmpty: false } locales ? locales : null,
+        };
         var findings = new DiagnosticBag();
         // Contract §9: an upTo that no loaded reading order places limits nothing, and never silently.
         if (caller.UpTo is { } upTo)
@@ -179,7 +185,9 @@ public sealed class MocaSearch
             };
         }
 
-        var (fetch, filters) = Plan(request, caller, now, index, loaded, composition);
+        // Contract §9.2 step 5.4: which representations steps 5.1 to 5.3 keep, worked out once per call.
+        var eligible = new Eligibility(now, index, caller.IncludeAll, _audiences, _allowUnlabelled);
+        var (fetch, filters) = Plan(request, caller, now, index, loaded, composition, eligible);
         // Contract §15.3–15.4: each node's resolved terms, and which packages are closed or hidden for the request.
         var resolver = caller.Terms is { } termsRequest ? ResolverFor(termsRequest, composition, view) : null;
         // Contract §9.2, "Filters come before the limit": ask again, for more each time, until limit records pass the
@@ -218,8 +226,24 @@ public sealed class MocaSearch
 
             // Counted afresh each round: the last round's count is the one reported.
             var excluded = caller.Terms is not null ? new TermsCount() : null;
-            var passed = Gate(candidates, caller, loaded, view, composition, resolver, excluded, withheld);
-            var done = passed.Count >= caller.Limit || hits.Count < size;
+            // Package spec §7.4: a store search needs the states of the editions its slots choose among.
+            if (view is not null && caller.Locale is not null && caller.Editions != EditionsMode.All && composition.HasSlots
+                && await view.EnsureAsync(EditionDigests(composition), cancellationToken).ConfigureAwait(false))
+            {
+                composition = CompositionOf(loaded, view);
+                if (caller.Terms is { } editionTerms)
+                {
+                    resolver = ResolverFor(editionTerms, composition, view);
+                }
+            }
+
+            var round = new SlotRound(now, index, caller, loaded, view, composition, resolver);
+            var passed = Gate(candidates, caller, loaded, view, composition, resolver, excluded, withheld, eligible, round);
+            // Contract §9.2, "Language first": with localeMode first, limit records of the first group, or no more hits.
+            var enough = caller.Locale is not null && caller.LocaleMode == LocaleMode.First
+                ? passed.Count(r => LocaleGroup(r, caller.Locale) == 0) >= caller.Limit
+                : passed.Count >= caller.Limit;
+            var done = enough || hits.Count < size;
             var truncated = !done && _maxCandidates is { } max && size >= max;
             if (done || truncated)
             {
@@ -232,6 +256,21 @@ public sealed class MocaSearch
                 excluded?.Report(findings, "records");
                 // Contract §9.4: records withheld because a state they depend on is missing, never returned unlimited.
                 withheld.Report(findings);
+                // Package spec §7.4: a slot that hid records while its chosen edition returned none, and slots that
+                // disagree, are never silent.
+                foreach (var (iri, chosen, composer, digest, hid) in round.Hid.Values)
+                {
+                    if (!passed.Any(r => composer.Under(r.Package.Digest).Contains(digest)))
+                    {
+                        findings.Add(DiagnosticCodes.S012EditionSlotEmpty, $"slot {iri} left out {hid} record(s) for {chosen}, which this search returned nothing from");
+                    }
+                }
+
+                foreach (var (iri, chosen) in round.Disagree.Values)
+                {
+                    findings.Add(DiagnosticCodes.S013EditionSlotsDisagree, $"slot {iri} chose {chosen}, which another slot leaves out, so it left nothing out");
+                }
+
 
                 view?.Report();
                 Diagnostics = findings.Items;
@@ -372,7 +411,7 @@ public sealed class MocaSearch
     }
 
     private (int Fetch, SearchFilters Filters) Plan(SearchOptions request, SearchOptions caller, DateTimeOffset now, RelationIndex index,
-        Dictionary<string, PackageResult> loaded, CompositionIndex composition)
+        Dictionary<string, PackageResult> loaded, CompositionIndex composition, Eligibility eligible)
     {
         // Contract §9.5: for a store search, whether any package in the store binds members, from the cached index.
         var composed = _library is not null ? composition.HasBindings : _source!.Index.HasBindings;
@@ -392,21 +431,31 @@ public sealed class MocaSearch
             }
         }
 
+        // Contract §9.2 step 5.4 and §9.5: the locale chooses among the representations steps 5.1 to 5.3 keep, which a
+        // backend cannot see; so when a node's representations differ there, locale is applied only in the gate.
+        var localeHeld = request.Locale is not null && _library is not null && _library.Packages.Any(p =>
+            p.Result.Nodes.Any(node => node.Representations.Count > 1 && node.Representations.Select(eligible.In(p.Result, node)).Distinct().Count() > 1));
         var concepts = ConceptsFor(request);
         // The store's allowlist is the host's own list, handed on as it is, never copied.
         var digests = _library is not null ? _library.Packages.Select(p => p.Result.Digest!).ToList() : _source!.Digests;
         // Contract §9.5: a record bound by composition carries none of those concepts itself, so the filter is left to
         // the gate when any loaded package binds members.
-        var filters = new SearchFilters(digests, exclude, _audiences, request.Locale, composed ? null : concepts, _allowUnlabelled)
+        var filters = new SearchFilters(digests, exclude, _audiences, localeHeld ? null : request.Locale, composed ? null : concepts, _allowUnlabelled)
         {
             // The search's own candidate check for what has no pushdown filter: upTo, and concepts bound by composition.
-            Accept = AcceptFor(caller, concepts, loaded, composition, now),
+            Accept = AcceptFor(caller, concepts, loaded, composition, now, d => LiveIn(d, now, index, loaded, null)),
+            // Contract §9.5: a locale held back for the gate means the backend keeps every representation of a node.
+            EveryRepresentation = localeHeld,
         };
         // Ask for more than the limit when the gate may drop hits (no pushdown, or a filter with no pushdown), or when
         // an egress hook reorders them and needs candidates to choose from. Either way the search asks again while too
         // few pass (contract §9.2).
         var pushdown = _backend.Features.HasFlag(BackendFeatures.FilterPushdown);
-        var first = pushdown && _hooks.Egress is null && request.UpTo is null && !(composed && concepts is not null)
+        // A store search loads its composers' states with its hits, after this plan, so it cannot yet tell whether any
+        // folds editions; its index knows whether any package it holds has slots (package spec §7.4).
+        var folds = request.Locale is not null && request.Editions != EditionsMode.All && (_library is null ? _source!.Index.HasSlots : composition.HasSlots);
+        var moded = request.Locale is not null && request.LocaleMode != LocaleMode.Choose;
+        var first = pushdown && !localeHeld && !folds && !moded && _hooks.Egress is null && request.UpTo is null && !(composed && concepts is not null)
             ? request.Limit
             : (int)Math.Min((long)request.Limit * _overfetch, int.MaxValue);
         return (Math.Max(1, _maxCandidates is { } max ? Math.Min(first, max) : first), filters);
@@ -417,7 +466,7 @@ public sealed class MocaSearch
     /// tests (steps 5.5 and 5.6) on the node's package, path and concepts. Library searches only.
     /// </summary>
     private Func<SearchHit, bool>? AcceptFor(SearchOptions caller, IReadOnlyList<string>? concepts, Dictionary<string, PackageResult> loaded,
-        CompositionIndex composition, DateTimeOffset now)
+        CompositionIndex composition, DateTimeOffset now, Func<string, bool> live)
     {
         if (_library is null)
         {
@@ -456,7 +505,7 @@ public sealed class MocaSearch
                 return false;
             }
 
-            return upTo is null || PassesUpTo(record, upTo, loaded, null, composition, late);
+            return upTo is null || PassesUpTo(record, upTo, loaded, null, composition, late, live);
         };
     }
 
@@ -479,7 +528,7 @@ public sealed class MocaSearch
     /// and whose reading order places upTo limits it by the node's own concepts and the concepts it binds it to.
     /// </summary>
     private bool PassesUpTo(CitationRecord record, string upTo, Dictionary<string, PackageResult> loaded, StoreView? view,
-        CompositionIndex composition, Dictionary<string, (ReadingOrder Order, HashSet<string> Late)?> late)
+        CompositionIndex composition, Dictionary<string, (ReadingOrder Order, HashSet<string> Late)?> late, Func<string, bool> live)
     {
         if (!ReadingOrder.Passes(record, ReadingOrderOf(record.Package.Digest, loaded, view), upTo))
         {
@@ -493,6 +542,12 @@ public sealed class MocaSearch
             // Contract §9, Members: a composer limits a member only when its signers speak for the member (as for
             // relations, R004), or the host allows unsigned packages to.
             if (!_allowUnsigned && !TrustRoot.ScopeCovers(RelationScopesOf(composer.Digest, loaded, view), record.Package.Id))
+            {
+                continue;
+            }
+
+            // Package spec §7.4, contract §9: a composer that is superseded or out of force limits nothing.
+            if (!live(composer.Digest))
             {
                 continue;
             }
@@ -518,6 +573,218 @@ public sealed class MocaSearch
         }
 
         return true;
+    }
+
+    /// <summary>
+    /// Package spec §7.4, "Search", and contract §9.2 step 5.4: whether the edition groups keep a record. Only slots of
+    /// composites that are in force, not superseded and whose signers cover the record's package count. Each chooses
+    /// among the editions this search can return; a slot whose chosen edition another such slot leaves out hides nothing.
+    /// </summary>
+    private bool KeepsEdition(CitationRecord record, IReadOnlyList<string> locale, SlotRound round)
+    {
+        foreach (var composer in round.Composition.ComposersOf(record.Package.Digest))
+        {
+            if (!composer.HasSlots || !Covers(composer.Digest, record.Package.Id, round) || !Live(composer.Digest, round))
+            {
+                continue;
+            }
+
+            var under = composer.Under(record.Package.Digest);
+            foreach (var (slot, available) in composer.Slots)
+            {
+                var holding = available.Where(kv => under.Contains(kv.Value.Digest)).Select(kv => kv.Key).ToList();
+                if (holding.Count == 0)
+                {
+                    continue;
+                }
+
+                var chosen = Choice(composer, slot, available, locale, round);
+                if (chosen is null || holding.Contains(chosen, StringComparer.Ordinal))
+                {
+                    continue;
+                }
+
+                var key = $"{composer.Digest}\u0000{slot.Iri}";
+                if (HiddenElsewhere(composer, slot, available[chosen].Digest, chosen, locale, round))
+                {
+                    round.Disagree[key] = (slot.Iri, chosen);
+                    continue;
+                }
+
+                var hid = round.Hid.TryGetValue(key, out var tally) ? tally.Hid : 0;
+                round.Hid[key] = (slot.Iri, chosen, composer, available[chosen].Digest, hid + 1);
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>Whether another counting slot that holds the chosen edition chooses something else.</summary>
+    private bool HiddenElsewhere(Composer composer, EditionSlot slot, string digest, string chosen, IReadOnlyList<string> locale, SlotRound round)
+    {
+        foreach (var other in round.Composition.ComposersOf(digest))
+        {
+            if (!other.HasSlots || !Covers(other.Digest, chosen, round) || !Live(other.Digest, round))
+            {
+                continue;
+            }
+
+            var under = other.Under(digest);
+            foreach (var (s, available) in other.Slots)
+            {
+                if (ReferenceEquals(other, composer) && s.Iri == slot.Iri)
+                {
+                    continue;
+                }
+
+                var holding = available.Where(kv => under.Contains(kv.Value.Digest)).Select(kv => kv.Key).ToList();
+                if (holding.Count == 0)
+                {
+                    continue;
+                }
+
+                if (Choice(other, s, available, locale, round) is { } c && !holding.Contains(c, StringComparer.Ordinal))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>Package spec §7.4, "Choosing": the slot's edition for the locale among those this search can return.</summary>
+    private string? Choice(Composer composer, EditionSlot slot, Dictionary<string, CompositionMember> available, IReadOnlyList<string> locale, SlotRound round)
+    {
+        var key = $"{composer.Digest}\u0000{slot.Iri}";
+        if (!round.Choices.TryGetValue(key, out var chosen))
+        {
+            var languages = available
+                .Where(kv => composer.MembersUnder(kv.Value.Digest).Any(d => CanReturn(d, round)))
+                .ToDictionary(kv => kv.Key, kv => kv.Value.Language, StringComparer.Ordinal);
+            chosen = OpenMoca.Reader.Structure.Editions.Choose(slot, languages, locale);
+            round.Choices[key] = chosen;
+        }
+
+        return chosen;
+    }
+
+    /// <summary>
+    /// Package spec §7.4, "Choosing": whether a package can return a record to this search: it is loaded (for a store,
+    /// its state is held), and one of its files passes steps 5.1 to 5.3 and, with a terms request, the terms gate.
+    /// </summary>
+    private bool CanReturn(string digest, SlotRound round)
+    {
+        if (round.Returns.TryGetValue(digest, out var can))
+        {
+            return can;
+        }
+
+        IReadOnlyList<StoredFile>? files = null;
+        var held = false;
+        if (_library is not null && round.Loaded.TryGetValue(digest, out var result))
+        {
+            files = Availability.FileSummary(result);
+            held = true;
+        }
+        else if (round.View?.States.TryGetValue(digest, out var state) == true)
+        {
+            files = state.Files;
+            held = true;
+        }
+
+        Func<string?, bool>? terms = round.Caller.Terms is { } request && round.Resolver is { } resolver
+            ? path =>
+            {
+                var (ai, rating, _) = resolver.NodeTerms(digest, path ?? "");
+                return TermsRules.GateReasons(request, ai, rating).Count == 0;
+            }
+            : null;
+        can = held && Availability.SummaryPasses(files, round.Now, Superseded(digest, round.Index, round.Loaded, round.View), round.Caller.IncludeAll, _audiences, _allowUnlabelled, terms);
+        round.Returns[digest] = can;
+        return can;
+    }
+
+    private bool Superseded(string digest, RelationIndex index, Dictionary<string, PackageResult> loaded, StoreView? view)
+    {
+        var (id, version) = _library is not null
+            ? loaded.TryGetValue(digest, out var r) ? (r.Id, r.Version) : (null, null)
+            : view?.States.TryGetValue(digest, out var s) == true ? (s.Id, s.Version) : (null, null);
+        return id is not null && (index.Superseded.GetValueOrDefault($"{id}@{version}")?.Count ?? 0) > 0;
+    }
+
+    /// <summary>Package spec §7.4: whether a composite folds and limits: in force and not superseded.</summary>
+    private bool Live(string digest, SlotRound round)
+    {
+        if (!round.Live.TryGetValue(digest, out var live))
+        {
+            live = LiveIn(digest, round.Now, round.Index, round.Loaded, round.View);
+            round.Live[digest] = live;
+        }
+
+        return live;
+    }
+
+    private bool LiveIn(string digest, DateTimeOffset now, RelationIndex index, Dictionary<string, PackageResult> loaded, StoreView? view)
+    {
+        string? from, until;
+        if (_library is not null)
+        {
+            if (!loaded.TryGetValue(digest, out var r))
+            {
+                return false;
+            }
+
+            (from, until) = (JsonValues.StringOf(r.Manifest?["validFrom"]), JsonValues.StringOf(r.Manifest?["validUntil"]));
+        }
+        else
+        {
+            if (view?.States.TryGetValue(digest, out var s) != true)
+            {
+                return false;
+            }
+
+            (from, until) = (s!.ValidFrom, s.ValidUntil);
+        }
+
+        return Availability.PackageInForce(from, until, now) && !Superseded(digest, index, loaded, view);
+    }
+
+    private bool Covers(string composerDigest, string id, SlotRound round) =>
+        _allowUnsigned || TrustRoot.ScopeCovers(RelationScopesOf(composerDigest, round.Loaded, round.View), id);
+
+    /// <summary>The digests of every slot's editions, and of the members under them, in a composition.</summary>
+    private static List<string> EditionDigests(CompositionIndex composition) =>
+        [.. composition.Composers.SelectMany(c => c.Slots.SelectMany(s => s.Available.Values.SelectMany(e => c.MembersUnder(e.Digest)))).Distinct(StringComparer.Ordinal)];
+
+    /// <summary>One round of the gate's edition groups: choices and what can be returned, and what each slot hid.</summary>
+    private sealed class SlotRound(DateTimeOffset now, RelationIndex index, SearchOptions caller, Dictionary<string, PackageResult> loaded,
+        StoreView? view, CompositionIndex composition, TermsResolver? resolver)
+    {
+        public DateTimeOffset Now { get; } = now;
+
+        public RelationIndex Index { get; } = index;
+
+        public SearchOptions Caller { get; } = caller;
+
+        public Dictionary<string, PackageResult> Loaded { get; } = loaded;
+
+        public StoreView? View { get; } = view;
+
+        public CompositionIndex Composition { get; } = composition;
+
+        public TermsResolver? Resolver { get; } = resolver;
+
+        public Dictionary<string, string?> Choices { get; } = new(StringComparer.Ordinal);
+
+        public Dictionary<string, bool> Returns { get; } = new(StringComparer.Ordinal);
+
+        public Dictionary<string, bool> Live { get; } = new(StringComparer.Ordinal);
+
+        public Dictionary<string, (string Iri, string Chosen, Composer Composer, string Digest, int Hid)> Hid { get; } = new(StringComparer.Ordinal);
+
+        public Dictionary<string, (string Iri, string Chosen)> Disagree { get; } = new(StringComparer.Ordinal);
     }
 
     private IReadOnlyList<string> RelationScopesOf(string digest, Dictionary<string, PackageResult> loaded, StoreView? view) =>
@@ -586,7 +853,7 @@ public sealed class MocaSearch
     /// best first; the caller keeps the limit.
     /// </summary>
     private List<CitationRecord> Gate(IReadOnlyList<CitationRecord> candidates, SearchOptions caller, Dictionary<string, PackageResult> loaded,
-        StoreView? view, CompositionIndex composition, TermsResolver? resolver, TermsCount? excluded, Withheld withheld)
+        StoreView? view, CompositionIndex composition, TermsResolver? resolver, TermsCount? excluded, Withheld withheld, Eligibility eligible, SlotRound round)
     {
         var concepts = ConceptsFor(caller);
         var wanted = concepts is null ? null : concepts.ToHashSet(StringComparer.Ordinal);
@@ -618,7 +885,19 @@ public sealed class MocaSearch
                 continue;
             }
 
-            if (caller.Locale is not null && !LocaleOk(record, caller.Locale, loaded))
+            if (caller.Locale is not null && !LocaleOk(record, caller.Locale, loaded, view, eligible))
+            {
+                continue;
+            }
+
+            // Contract §9.2 step 5.4, package spec §7.4: one edition per slot, where the composite speaks for the record.
+            if (caller.Locale is not null && caller.Editions != EditionsMode.All && composition.HasSlots && !KeepsEdition(record, caller.Locale, round))
+            {
+                continue;
+            }
+
+            // Contract §9: localeMode only keeps records whose language matches an entry of the locale list.
+            if (caller.Locale is not null && caller.LocaleMode == LocaleMode.Only && LocaleGroup(record, caller.Locale) == caller.Locale.Count)
             {
                 continue;
             }
@@ -629,7 +908,7 @@ public sealed class MocaSearch
             }
 
             // Contract §9.2 step 6: upTo follows the caller; an ingress hook never changes it.
-            if (caller.UpTo is { } upTo && !PassesUpTo(record, upTo, loaded, view, composition, late))
+            if (caller.UpTo is { } upTo && !PassesUpTo(record, upTo, loaded, view, composition, late, d => Live(d, round)))
             {
                 continue;
             }
@@ -641,7 +920,8 @@ public sealed class MocaSearch
                 continue;
             }
 
-            // Contract §9.2 step 5.3 and §15.4: with a terms request, the terms gate. Without one, terms remove nothing,
+            // Contract §9.2 step 5.7 and §15.4: with a terms request, the terms gate, after every other filter but one per
+            // span, so U004 counts only records the search would otherwise return. Without one, terms remove nothing,
             // and a record never carries terms a backend or hook gave it.
             var kept = record with { Terms = null };
             if (caller.Terms is { } request)
@@ -664,7 +944,27 @@ public sealed class MocaSearch
             records = records.OrderByDescending(r => r.Score ?? 0).ToList();
         }
 
+        // Contract §9: localeMode first orders by the first locale entry each record matches, stably within a group.
+        if (caller.Locale is { } locales && caller.LocaleMode == LocaleMode.First)
+        {
+            records = records.OrderBy(r => LocaleGroup(r, locales)).ToList();
+        }
+
         return records;
+    }
+
+    /// <summary>Contract §9: the index of the first locale entry a record's language matches, or the list's length for none.</summary>
+    private static int LocaleGroup(CitationRecord record, IReadOnlyList<string> locales)
+    {
+        for (var i = 0; i < locales.Count; i++)
+        {
+            if (LocaleLookup.Matches(record.Node.Locale, [locales[i]]))
+            {
+                return i;
+            }
+        }
+
+        return locales.Count;
     }
 
     /// <summary>
@@ -688,19 +988,73 @@ public sealed class MocaSearch
         return resolver.WithoutHidden(record with { Terms = TermsRules.RecordTerms(authority, ai, rating, TermsRules.ResolveExport(terms, composites)) });
     }
 
-    private static bool LocaleOk(CitationRecord record, string locale, Dictionary<string, PackageResult> loaded)
+    private static bool LocaleOk(CitationRecord record, IReadOnlyList<string> locale, Dictionary<string, PackageResult> loaded, StoreView? view, Eligibility eligible)
     {
         loaded.TryGetValue(record.Package.Digest, out var result);
         var node = result?.Nodes.FirstOrDefault(n => n.Path == record.Node.Path);
         if (node is null)
         {
-            var want = locale.ToLowerInvariant();
-            var have = (record.Node.Locale ?? "").ToLowerInvariant();
-            return have == want || want.StartsWith(have + "-", StringComparison.Ordinal) || have.StartsWith(want + "-", StringComparison.Ordinal);
+            return StoredLocaleOk(record, locale, view?.States.GetValueOrDefault(record.Package.Digest), eligible);
         }
 
-        var rep = Citations.Citations.PickRepresentation(node, locale);
-        return (rep.Locale ?? JsonValues.StringOf(result!.Manifest?["language"])) == record.Node.Locale;
+        // Contract §9.2 step 5.4: chosen among the representations that pass steps 5.1 to 5.3, so a retired translation
+        // falls back as a missing one does.
+        var rep = Citations.Citations.PickRepresentation(node, locale, eligible.In(result!, node));
+        return rep is not null && LocaleLookup.RepresentationTag(node, rep) == record.Node.Locale;
+    }
+
+    /// <summary>
+    /// Contract §9.4: a store record's node comes from its package state, which lists the files of each node with more
+    /// than one, so a store search chooses one per node as a library does, among the files that pass steps 5.1 to 5.3.
+    /// A node the state does not list has one file. A state from before 0.8.0 lists none: a record then passes when its
+    /// own language matches the request, as in 0.7.0.
+    /// </summary>
+    private static bool StoredLocaleOk(CitationRecord record, IReadOnlyList<string> locale, PackageState? state, Eligibility eligible)
+    {
+        if (state?.Representations is not { } files)
+        {
+            return LocaleLookup.Matches(record.Node.Locale, locale);
+        }
+
+        if (!files.TryGetValue(record.Node.Path, out var list) || list is null)
+        {
+            return true;
+        }
+
+        var kept = list.Where(f => f is not null && eligible.Kept(f, record.Trust.Superseded)).ToList();
+        var fallback = kept.FirstOrDefault(f => f.Default == true) ?? Citations.Citations.LowestTag(kept, f => f.Tag);
+        var chosen = LocaleLookup.Lookup(kept.Select(f => (f.Tag, f)), locale) ?? fallback;
+        return chosen is not null && chosen.Tag == record.Node.Locale;
+    }
+
+    /// <summary>
+    /// Contract §9.2 steps 5.2 and 5.3, per representation: whether the default retrieval policy (unless the host opted
+    /// in) and the audience set keep it. Cached for one search call. The terms gate is per node, so it never tells two
+    /// representations apart.
+    /// </summary>
+    private sealed class Eligibility(DateTimeOffset now, RelationIndex index, bool includeAll, IReadOnlyList<string>? audiences, bool allowUnlabelled)
+    {
+        private readonly Dictionary<(PackageResult, ContentNode), Dictionary<Representation, bool>> _kept = [];
+
+        public Func<Representation, bool> In(PackageResult result, ContentNode node)
+        {
+            if (!_kept.TryGetValue((result, node), out var byRep))
+            {
+                byRep = new Dictionary<Representation, bool>(ReferenceEqualityComparer.Instance);
+                foreach (var rep in node.Representations)
+                {
+                    var record = Citations.Citations.For(result, node, rep, now, index);
+                    byRep[rep] = (includeAll || Citations.Citations.PassesDefaultPolicy(record)) && Audience.Allowed(record, audiences, allowUnlabelled);
+                }
+
+                _kept[(result, node)] = byRep;
+            }
+
+            return rep => byRep.GetValueOrDefault(rep);
+        }
+
+        /// <summary>The same test for a file a package state lists (contract §9.4).</summary>
+        public bool Kept(StoredFile file, bool superseded) => file.Kept(now, superseded, includeAll, audiences, allowUnlabelled);
     }
 
     /// <summary>A stored record with its clock-dependent fields recomputed for now.</summary>

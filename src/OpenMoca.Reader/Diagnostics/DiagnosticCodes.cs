@@ -145,6 +145,8 @@ public static class DiagnosticCodes
     public const string O003RemoteReference = "O003_REMOTE_REFERENCE";
     /// <summary>requires, broader or hasPart forms a cycle.</summary>
     public const string O005StructureCycle = "O005_STRUCTURE_CYCLE";
+    /// <summary>An edition group names no member, no edition of its slot as default, or two defaults; the statement is ignored.</summary>
+    public const string O006EditionGroupInvalid = "O006_EDITION_GROUP_INVALID";
 
     // Sidecar indexes
     /// <summary>index.json does not validate against the sidecar schema.</summary>
@@ -174,6 +176,12 @@ public static class DiagnosticCodes
     /// package's, or one whose relations act on it) was asked for and not given (contract §9.4).
     /// </summary>
     public const string S011StateMissing = "S011_STATE_MISSING";
+
+    /// <summary>An edition group left out records for its chosen edition, and the search returned nothing from it (package spec §7.4).</summary>
+    public const string S012EditionSlotEmpty = "S012_EDITION_SLOT_EMPTY";
+
+    /// <summary>Two edition groups that may leave out records chose different editions, so one left nothing out (package spec §7.4).</summary>
+    public const string S013EditionSlotsDisagree = "S013_EDITION_SLOTS_DISAGREE";
 
     // Creators' terms (contract §15)
     /// <summary>A field of terms is malformed. The package stays valid; the field counts as its strictest value when terms are applied.</summary>
@@ -245,6 +253,7 @@ public static class DiagnosticCodes
         [O002ConceptUndeclared] = DiagnosticSeverity.Warning,
         [O003RemoteReference] = DiagnosticSeverity.Warning,
         [O005StructureCycle] = DiagnosticSeverity.Warning,
+        [O006EditionGroupInvalid] = DiagnosticSeverity.Warning,
         [S001SidecarInvalid] = DiagnosticSeverity.Error,
         [S002SidecarTargetMismatch] = DiagnosticSeverity.Error,
         [S003SidecarStale] = DiagnosticSeverity.Warning,
@@ -256,6 +265,8 @@ public static class DiagnosticCodes
         [S009SidecarItemsReplaced] = DiagnosticSeverity.Info,
         [S010SearchTruncated] = DiagnosticSeverity.Warning,
         [S011StateMissing] = DiagnosticSeverity.Warning,
+        [S012EditionSlotEmpty] = DiagnosticSeverity.Info,
+        [S013EditionSlotsDisagree] = DiagnosticSeverity.Warning,
         [U001TermsInvalid] = DiagnosticSeverity.Warning,
         [U002TermsLoosened] = DiagnosticSeverity.Warning,
         [U003TermsUnknownValue] = DiagnosticSeverity.Warning,

@@ -15,12 +15,17 @@ public sealed record PackageStructure(bool Present, bool Ok, IReadOnlyList<Struc
     /// <summary>The structure file.</summary>
     public const string StructureFile = "structure.ttl";
 
+    /// <summary>The composite's own edition groups (package spec §7.4), ordered by IRI. Empty when it has none.</summary>
+    public IReadOnlyList<EditionSlot> Slots { get; init; } = [];
+
     internal static PackageStructure Read(
         IReadOnlyDictionary<string, byte[]> bytes,
         IReadOnlyList<ContentNode> nodes,
         DiagnosticBag diagnostics,
         ReaderLimits limits,
-        string? origin)
+        string? origin,
+        IReadOnlyCollection<string>? memberIds = null,
+        string? ownId = null)
     {
         bytes.TryGetValue(StructureFile, out var ttl);
         var bound = nodes.SelectMany(n => n.Representations).Where(r => r.Moca["concepts"] is JsonArray).ToList();
@@ -108,7 +113,33 @@ public sealed record PackageStructure(bool Present, bool Ok, IReadOnlyList<Struc
             }
         }
 
+        // Package spec §5.4: a translation that writes no moca.concepts is bound as its default file is.
+        foreach (var node in nodes)
+        {
+            foreach (var rep in node.Representations)
+            {
+                var from = Inheritance.SourceOf(node, rep, "concepts");
+                if (!ReferenceEquals(from, rep) && from.Concepts is { } concepts)
+                {
+                    rep.Concepts = [.. concepts];
+                }
+            }
+        }
+
+        // Package spec §7.4: the composite's own edition groups.
+        var slots = Editions.ReadSlots(graph, memberIds ?? [], diagnostics, StructureFile, ownId);
+        // Package spec §7.4, "Problems": an ignored statement binds nothing, in this package's structure or the merged one.
+        var bySlot = slots.ToDictionary(s => s.Iri, StringComparer.Ordinal);
+        bool Kept(StructureFact f) => f.Kind switch
+        {
+            "workExample" => bySlot.TryGetValue(f.S, out var sl) && sl.Editions.Contains(f.O!, StringComparer.Ordinal),
+            "defaultEdition" => bySlot.TryGetValue(f.S, out var sl) && sl.Default == f.O,
+            _ => true,
+        };
+        var facts = parsed.Facts.All(Kept) ? parsed.Facts : [.. parsed.Facts.Where(Kept)];
+        var read = ReferenceEquals(facts, parsed.Facts) ? graph : new StructureGraph(facts);
+
         var ok = !diagnostics.Since(before).Any(d => d.Code.StartsWith('O'));
-        return new PackageStructure(true, ok, parsed.Facts, graph);
+        return new PackageStructure(true, ok, facts, read) { Slots = slots };
     }
 }

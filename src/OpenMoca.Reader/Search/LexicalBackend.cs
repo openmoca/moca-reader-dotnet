@@ -116,11 +116,12 @@ public sealed class LexicalBackend(Library library) : ISearchBackend
             return filters.Accept is null || filters.Accept(hit);
         }
 
-        // Node ids repeat across versions of a package, so key on the digest too.
+        // One representation per node, unless the search asked for every one (contract §9.5). Node ids repeat across
+        // versions of a package, so key on the digest too.
         var seen = new HashSet<string>(StringComparer.Ordinal);
         IReadOnlyList<SearchHit> hits = Bm25.RankCounted(docs, query)
             .Where(r => Passes(r.Item.Hit, r.Item.Node, r.Item.Rep))
-            .Where(r => r.Item.Hit.Span is not null || seen.Add($"{r.Item.Hit.Digest} {r.Item.Hit.Node}"))
+            .Where(r => r.Item.Hit.Span is not null || filters.EveryRepresentation || seen.Add($"{r.Item.Hit.Digest} {r.Item.Hit.Node}"))
             .Take(limit)
             .Select(r => r.Item.Hit with { Score = r.Score })
             .ToList();
