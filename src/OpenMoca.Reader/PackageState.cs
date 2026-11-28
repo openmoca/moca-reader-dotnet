@@ -34,6 +34,15 @@ public sealed partial record PackageState
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public IReadOnlyDictionary<string, string>? NodeLanguages { get; init; }
 
+    /// <summary>
+    /// Contract §9.4: node path to the node's files, the default first, for each node with more than one, so a store
+    /// search chooses one representation per node as a library does. Empty when no node has more than one; null in a
+    /// state from before 0.8.0, whose records are matched by their own tag.
+    /// </summary>
+    [JsonPropertyName("representations")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyDictionary<string, IReadOnlyList<StoredFile>>? Representations { get; init; }
+
     /// <summary>The manifest's relations.</summary>
     [JsonPropertyName("relations")] public JsonArray Relations { get; init; } = [];
 
@@ -95,6 +104,7 @@ public sealed partial record PackageState
             Version = result.Version,
             Language = language,
             NodeLanguages = nodeLanguages.Count > 0 ? nodeLanguages : null,
+            Representations = RepresentationsOf(result),
             Relations = result.Manifest?["relations"] is JsonArray relations ? (JsonArray)relations.DeepClone() : [],
             RelationScopes = [.. result.RelationScopes],
             Signers = [.. result.Signers],
@@ -150,6 +160,32 @@ public sealed partial record PackageState
     {
         ArgumentNullException.ThrowIfNull(packages);
         return Search.StoreIndex.Build(packages.DistinctBy(p => p.Digest, StringComparer.Ordinal), allowUnsignedRelations).Relations;
+    }
+
+    /// <summary>Contract §9.4: each node with more than one file, its files with what steps 5.2 and 5.3 of the gate read.</summary>
+    private static Dictionary<string, IReadOnlyList<StoredFile>> RepresentationsOf(PackageResult result)
+    {
+        var now = DateTimeOffset.UnixEpoch;
+        var out_ = new Dictionary<string, IReadOnlyList<StoredFile>>(StringComparer.Ordinal);
+        foreach (var node in result.Nodes.Where(n => n.Representations.Count > 1))
+        {
+            out_[node.Path] = [.. node.Representations.Select(rep =>
+            {
+                var record = Citations.Citations.For(result, node, rep, now);
+                return new StoredFile
+                {
+                    Tag = Content.LocaleLookup.RepresentationTag(node, rep),
+                    Default = rep.Locale is null ? true : null,
+                    Status = record.Trust.Status,
+                    ValidFrom = record.Trust.ValidFrom,
+                    ValidUntil = record.Trust.ValidUntil,
+                    Audience = record.Audience,
+                    AudienceInvalid = record.AudienceInvalid == true ? true : null,
+                };
+            })];
+        }
+
+        return out_;
     }
 
     [GeneratedRegex(@"\.[Mm][Dd]\z")]
@@ -213,3 +249,65 @@ public sealed partial record PackageState
 public sealed record PackageTermsState(
     [property: JsonPropertyName("terms")] JsonNode Terms,
     [property: JsonPropertyName("authority")] string Authority);
+
+/// <summary>
+/// One file of a node in a package state (Reader contract §9.4): its tag, whether it is the default file, and what
+/// steps 5.2 and 5.3 of the search gate read: its status, the validity window it ends up with, and its audience.
+/// </summary>
+public sealed record StoredFile
+{
+    /// <summary>The file's language tag (the default file's is its node's language); null when it has none.</summary>
+    [JsonPropertyName("tag")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Tag { get; init; }
+
+    /// <summary>True for the node's default file.</summary>
+    [JsonPropertyName("default")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? Default { get; init; }
+
+    /// <summary>The file's status, as its citation record carries it.</summary>
+    [JsonPropertyName("status")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Status { get; init; }
+
+    /// <summary>The start of the window the file ends up with.</summary>
+    [JsonPropertyName("validFrom")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ValidFrom { get; init; }
+
+    /// <summary>The end of the window the file ends up with.</summary>
+    [JsonPropertyName("validUntil")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ValidUntil { get; init; }
+
+    /// <summary>The file's audience label.</summary>
+    [JsonPropertyName("audience")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Audience { get; init; }
+
+    /// <summary>True when the file's audience label is malformed.</summary>
+    [JsonPropertyName("audienceInvalid")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? AudienceInvalid { get; init; }
+
+    /// <summary>
+    /// Contract §9.2 steps 5.2 and 5.3: whether the default retrieval policy (unless the host opted in) and the audience
+    /// set keep this file now. <paramref name="superseded"/> is the package's.
+    /// </summary>
+    internal bool Kept(DateTimeOffset now, bool superseded, bool includeAll, IReadOnlyList<string>? audiences, bool allowUnlabelled)
+    {
+        if (!includeAll)
+        {
+            var from = ValidFrom is null ? null : Content.Dates.Parse(ValidFrom);
+            var until = ValidUntil is null ? null : Content.Dates.Parse(ValidUntil);
+            var inForce = (from is null || now >= from) && (until is null || now < until);
+            if (!inForce || superseded || Status == "deprecated")
+            {
+                return false;
+            }
+        }
+
+        return Search.Audience.Allowed(Audience, AudienceInvalid == true, audiences, allowUnlabelled);
+    }
+}

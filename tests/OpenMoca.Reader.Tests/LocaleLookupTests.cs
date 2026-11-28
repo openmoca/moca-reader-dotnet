@@ -122,4 +122,30 @@ public sealed class LocaleLookupTests
         Assert.NotEmpty(french);
         Assert.All(french, r => Assert.Equal("fr", r.Node.Locale));
     }
+    [Fact]
+    public void Pick_WhenTheDefaultIsNotACandidate_FallsBackToTheLowestTag()
+    {
+        // Contract §9.2 step 5.4, with the reference Reader's vectors.
+        var node = Node("en", "fr", "de", "pt-BR");
+        static bool NotDefault(Representation r) => r.Locale is not null;
+        Assert.Equal("de", Citations.Citations.PickRepresentation(node, ["es"], NotDefault)!.Locale);
+        Assert.Equal("de", Citations.Citations.PickRepresentation(node, ["en"], NotDefault)!.Locale);
+        Assert.Equal("fr", Citations.Citations.PickRepresentation(node, ["fr"], NotDefault)!.Locale);
+        Assert.Equal("fr", Citations.Citations.PickRepresentation(node, ["es"], r => r.Locale is "pt-BR" or "fr")!.Locale);
+        Assert.Null(Citations.Citations.PickRepresentation(node, ["es"], _ => false));
+    }
+
+    [Fact]
+    public void StoredFile_Kept_FollowsThePolicyAndTheAudience()
+    {
+        // Contract §9.4: a file a package state lists passes steps 5.2 and 5.3 as its citation record would.
+        var now = DateTimeOffset.Parse("2026-11-28T00:00:00Z", System.Globalization.CultureInfo.InvariantCulture);
+        Assert.True(new StoredFile { Tag = "fr", Status = "stable" }.Kept(now, false, false, null, false));
+        Assert.False(new StoredFile { Tag = "fr", Status = "deprecated" }.Kept(now, false, false, null, false));
+        Assert.True(new StoredFile { Tag = "fr", Status = "deprecated" }.Kept(now, false, true, null, false));
+        Assert.False(new StoredFile { Tag = "fr", Status = "stable", ValidUntil = "2026-01-01T00:00:00Z" }.Kept(now, false, false, null, false));
+        Assert.False(new StoredFile { Tag = "fr", Status = "stable" }.Kept(now, true, false, null, false));
+        Assert.False(new StoredFile { Tag = "fr", Status = "stable", Audience = "staff" }.Kept(now, false, false, ["public"], false));
+        Assert.True(new StoredFile { Tag = "fr", Status = "stable", Audience = "public" }.Kept(now, false, false, ["public"], false));
+    }
 }

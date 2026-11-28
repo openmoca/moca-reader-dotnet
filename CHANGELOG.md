@@ -19,6 +19,13 @@ For moca-spec 0.8.0: content in more than one language.
   the default retrieval policy and the audience set keep, so a deprecated or ended translation is treated as a missing
   one. When a loaded node's representations differ in those steps, `locale` is applied in the gate, not pushed down
   (§9.5). Unit test in `SearchLanguageTests`.
+  When the default is not a candidate either, the candidate with the lowest tag. The search then sets
+  `SearchFilters.EveryRepresentation`, and the lexical and hybrid backends return every matching representation of a
+  node instead of their best one, which could be the retired file.
+- **A store search chooses one representation per node** (contract §9.4), as a library search does:
+  `PackageState.Representations` lists each node's files (`StoredFile`: tag, default, status, window, audience), and
+  the gate chooses among those that pass steps 5.1 to 5.3. A state without it (from 0.7) is matched as before. Unit
+  tests in `LocaleLookupTests`.
 - **The terms gate's place** (contract §9.2 step 5.7): the spec now says what this Reader already did. Comments only.
 
 ### Added

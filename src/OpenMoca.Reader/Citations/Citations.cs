@@ -45,13 +45,31 @@ public static class Citations
     {
         ArgumentNullException.ThrowIfNull(node);
         var reps = eligible is null ? node.Representations : node.Representations.Where(eligible).ToList();
-        var fallback = reps.FirstOrDefault(r => r.Locale is null) ?? reps.FirstOrDefault();
+        // Contract §9.2 step 5.4: the default, else, when it is not a candidate, the candidate with the lowest tag.
+        var fallback = reps.FirstOrDefault(r => r.Locale is null) ?? LowestTag(reps, r => LocaleLookup.RepresentationTag(node, r));
         if (LocaleLookup.List(locale).Count == 0)
         {
             return fallback;
         }
 
         return LocaleLookup.Lookup(reps.Select(r => (LocaleLookup.RepresentationTag(node, r), r)), locale) ?? fallback;
+    }
+
+    /// <summary>The item with the lowest tag, compared lower-cased by code point; default for none.</summary>
+    internal static T? LowestTag<T>(IEnumerable<T> items, Func<T, string?> tagOf)
+    {
+        T? best = default;
+        string? bestTag = null;
+        foreach (var item in items)
+        {
+            var tag = (tagOf(item) ?? "").ToLowerInvariant();
+            if (bestTag is null || string.CompareOrdinal(tag, bestTag) < 0)
+            {
+                (best, bestTag) = (item, tag);
+            }
+        }
+
+        return best;
     }
 
     /// <summary>Builds one citation record for a representation of a node.</summary>

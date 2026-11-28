@@ -417,6 +417,8 @@ public sealed class MocaSearch
         {
             // The search's own candidate check for what has no pushdown filter: upTo, and concepts bound by composition.
             Accept = AcceptFor(caller, concepts, loaded, composition, now),
+            // Contract §9.5: a locale held back for the gate means the backend keeps every representation of a node.
+            EveryRepresentation = localeHeld,
         };
         // Ask for more than the limit when the gate may drop hits (no pushdown, or a filter with no pushdown), or when
         // an egress hook reorders them and needs candidates to choose from. Either way the search asks again while too
@@ -664,7 +666,7 @@ public sealed class MocaSearch
                 continue;
             }
 
-            if (caller.Locale is not null && !LocaleOk(record, caller.Locale, loaded, eligible))
+            if (caller.Locale is not null && !LocaleOk(record, caller.Locale, loaded, view, eligible))
             {
                 continue;
             }
@@ -767,20 +769,43 @@ public sealed class MocaSearch
         return resolver.WithoutHidden(record with { Terms = TermsRules.RecordTerms(authority, ai, rating, TermsRules.ResolveExport(terms, composites)) });
     }
 
-    private static bool LocaleOk(CitationRecord record, IReadOnlyList<string> locale, Dictionary<string, PackageResult> loaded, Eligibility eligible)
+    private static bool LocaleOk(CitationRecord record, IReadOnlyList<string> locale, Dictionary<string, PackageResult> loaded, StoreView? view, Eligibility eligible)
     {
         loaded.TryGetValue(record.Package.Digest, out var result);
         var node = result?.Nodes.FirstOrDefault(n => n.Path == record.Node.Path);
-        // A store record has no node to choose within: it passes when its own language matches the request.
         if (node is null)
         {
-            return LocaleLookup.Matches(record.Node.Locale, locale);
+            return StoredLocaleOk(record, locale, view?.States.GetValueOrDefault(record.Package.Digest), eligible);
         }
 
         // Contract §9.2 step 5.4: chosen among the representations that pass steps 5.1 to 5.3, so a retired translation
         // falls back as a missing one does.
         var rep = Citations.Citations.PickRepresentation(node, locale, eligible.In(result!, node));
         return rep is not null && LocaleLookup.RepresentationTag(node, rep) == record.Node.Locale;
+    }
+
+    /// <summary>
+    /// Contract §9.4: a store record's node comes from its package state, which lists the files of each node with more
+    /// than one, so a store search chooses one per node as a library does, among the files that pass steps 5.1 to 5.3.
+    /// A node the state does not list has one file. A state from before 0.8.0 lists none: a record then passes when its
+    /// own language matches the request, as in 0.7.0.
+    /// </summary>
+    private static bool StoredLocaleOk(CitationRecord record, IReadOnlyList<string> locale, PackageState? state, Eligibility eligible)
+    {
+        if (state?.Representations is not { } files)
+        {
+            return LocaleLookup.Matches(record.Node.Locale, locale);
+        }
+
+        if (!files.TryGetValue(record.Node.Path, out var list) || list is null)
+        {
+            return true;
+        }
+
+        var kept = list.Where(f => f is not null && eligible.Kept(f, record.Trust.Superseded)).ToList();
+        var fallback = kept.FirstOrDefault(f => f.Default == true) ?? Citations.Citations.LowestTag(kept, f => f.Tag);
+        var chosen = LocaleLookup.Lookup(kept.Select(f => (f.Tag, f)), locale) ?? fallback;
+        return chosen is not null && chosen.Tag == record.Node.Locale;
     }
 
     /// <summary>
@@ -808,6 +833,9 @@ public sealed class MocaSearch
 
             return rep => byRep.GetValueOrDefault(rep);
         }
+
+        /// <summary>The same test for a file a package state lists (contract §9.4).</summary>
+        public bool Kept(StoredFile file, bool superseded) => file.Kept(now, superseded, includeAll, audiences, allowUnlabelled);
     }
 
     /// <summary>A stored record with its clock-dependent fields recomputed for now.</summary>

@@ -35,6 +35,12 @@ public sealed record SearchFilters(
     /// gate still checks every candidate.
     /// </summary>
     public Func<SearchHit, bool>? Accept { get; init; }
+
+    /// <summary>
+    /// True when the caller named a locale and the search applies it in the gate instead of passing <c>Locale</c>
+    /// (Reader contract §9.5): a backend then returns every representation of a node that matches, not only its best.
+    /// </summary>
+    public bool EveryRepresentation { get; init; }
 }
 
 /// <summary>Backend features (Reader interface §5.2).</summary>
